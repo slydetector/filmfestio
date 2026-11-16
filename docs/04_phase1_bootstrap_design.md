@@ -57,7 +57,7 @@ A `status` surface and `app_state` bookkeeping round it out (section 9).
 | ------------------ | ---------------- | --- |
 | Async runtime      | `tokio` (full features) | standard |
 | HTTP client        | `reqwest` (rustls-tls, gzip) | streaming seed download + API; auto-decompresses the `.json.gz` |
-| SQLite             | `rusqlite` (`bundled`) | de-facto standard driver; single-writer design avoids `tokio-rusqlite`'s pool complexity |
+| SQLite             | `sqlx` (sqlite, bundled; async) | async-native (no `spawn_blocking` around the DB); one pool serves the writer + reads; migrations built in. (Chosen over `rusqlite`+`r2d2` during M1 — the sync stack fit the writer but forced `spawn_blocking` everywhere else.) |
 | Dates              | `chrono`         | seed-date arithmetic, ISO8601 |
 | Serde              | `serde`, `serde_json` | API responses, NDJSON seed lines |
 | Rate limiting      | `governor` (or a ~30-line hand-rolled token bucket) | shared 45 rps bucket; hand-rolled is a fine fallback if the API churn bothers us |
@@ -219,9 +219,10 @@ release lists), so the queue holds well under ~100 MB worst case.
 
 ### 7.1 Connection & pragmas
 
-- Single `rusqlite` Connection, `bundled` (no system sqlite dependency),
-  owned by the **writer task** and wrapped in a `Mutex` (writer is the only
-  user; the mutex is belt-and-braces for `spawn_blocking` hops).
+- One **sqlx** async pool (sqlite bundled, no system sqlite dependency).
+  The writer task owns the write path (`pool.begin()` per job); reads run
+  on the same pool natively async. (M1 implementation — supersedes the
+  original single-Connection + Mutex sketch below.)
 - Pragmas on open: `journal_mode=WAL`, `synchronous=NORMAL`,
   `foreign_keys=ON`, `busy_timeout=5000`.
 - DB file default `filmfest-data/filmfest.db` (`FILMFEST_DATA_DIR` to

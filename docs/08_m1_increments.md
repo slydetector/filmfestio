@@ -113,16 +113,16 @@ embedded migrations), and serves the addon manifest + `/healthz`.
     workloads.
   The config summary logged at startup shows the effective config without
   the key.
-- *Store* — `rusqlite` (bundled) behind an `r2d2` pool (max 4, min idle
-  1 so the WAL flip happens before sibling connections open). Per-
-  connection pragmas: `busy_timeout=5000`, `journal_mode=WAL`,
-  `foreign_keys=ON`. Migrations are embedded (`include_str!`) from
-  `migrations/` and applied in version order inside a `schema_migrations`
-  table; re-running is a no-op. `0001_init.sql` creates the full
-  canonical schema: `tmdb_seed_ids`, `app_state` (single row, seeded,
-  `schema_version=1`), `tmdb_movies`, `tmdb_releases`, `tmdb_fetch_failures`
-  (P1 §7.2) + `tmdb_runs`, `meta_cache` (06 §9), with indexes. Later
-  increments add files — the runner needs no changes.
+- *Store* — `sqlx` (sqlite, bundled) async pool (max 8, min 1). Connect
+  options carry the pragmas: `journal_mode=WAL`, `synchronous=NORMAL`,
+  `foreign_keys=ON`, `busy_timeout=5000`. Migrations use sqlx's built-in
+  runner (`migrate!`) over `migrations/`, tracked in `_sqlx_migrations`
+  (with checksums — editing an applied file panics at boot); re-running
+  is a no-op. `0001_init.sql` creates the full canonical schema:
+  `tmdb_seed_ids`, `app_state` (single row, seeded, `schema_version=1`),
+  `tmdb_movies`, `tmdb_releases`, `tmdb_fetch_failures` (P1 §7.2) +
+  `tmdb_runs`, `meta_cache` (06 §9), with indexes. Later increments add
+  files — the runner needs no changes.
 - *Server* — axum on `host:port`: `GET /` → the addon manifest (id
   `community.filmfest`, type `movie`, catalog
   `community.filmfest.festival`); `GET /healthz` →
@@ -169,29 +169,29 @@ embedded migrations), and serves the addon manifest + `/healthz`.
 
 ---
 
-## I2 — Store: lock, writer, read pool, shutdown
+## I2 — Store: lock, writer, pool, shutdown
 
 **Purpose:** the process lock, the single writer task, and clean
 shutdown work on top of the store from I1 (pool + full schema +
 migrations already exist). All writes go through one writer task; reads
-through the read pool.
+run directly on the shared sqlx pool (native async).
 
-**Files:** `src/store/{mod,init,schema,writer,read}.rs`, `src/shutdown.rs`.
+**Files:** `src/store/{mod,schema,writer}.rs`, `src/shutdown.rs`.
 
 **Design**
 
-- *Init sequence* (`store::init(&Config) -> Arc<Store>`):
+- *Init sequence* (`store::init(&Config) -> Store`, async):
   1. `flock` on `{data_dir}/filmfest.db.lock`, non-blocking; failure →
      error naming the lock path (exit 3).
-  2. Reuse the I1 pool (`filmfest.db`, `rusqlite` bundled; pragmas
+  2. Build the sqlx pool (`filmfest.db`; `SqliteConnectOptions` with
      `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`,
-     `busy_timeout=5000` are applied per connection).
-  3. Schema gate: the I1 migration runner applies `migrations/` in order
+     `busy_timeout=5000`; `max_connections=8`, `min_connections=1`).
+  3. Schema gate: sqlx's migrator applies `migrations/` in order
      (`0001_init.sql` = full P1 §7.2 + 06 §9 DDL, incl. the seeded
      `app_state` row). `app_state.schema_version > 1` → exit "newer
      schema, rebuild binary". Future increments add migration files.
-- *Writer* — one tokio task, `mpsc::Receiver<WriteJob>`; every rusqlite
-  call inside `spawn_blocking`; jobs (M1 set):
+- *Writer* — one tokio task, `mpsc::Receiver<WriteJob>`; each job is
+  native async sqlx work (transactions via `pool.begin()`); jobs (M1 set):
   - `LoadSeed { rows: Vec<SeedRow> }` → tx: `DELETE FROM tmdb_seed_ids` +
     bulk insert (batches of 5k) → commit.
   - `ApplySeedDiff { seed_date, seed_file, row_count, run_started_at }`
@@ -204,10 +204,13 @@ through the read pool.
   - `SetMode { mode, at }` → `app_state.last_mode_change_at`.
   Job results flow back over a `oneshot`; a `broadcast<Progress>` channel
   carries `{done, total, phase}` (consumed by the UI in I5).
-- *Read pool* — 4 connections, `SQLITE_OPEN_READ_ONLY`, each behind a
-  `Mutex`; `pool.checkout() -> Guard` (blocks briefly); handlers call in
+- *Reads* — axum handlers use the shared pool directly (`query_*`
+  `.fetch_one(&pool).await`); no separate read pool, no
   `spawn_blocking`. WAL guarantees consistent snapshots concurrent with
-  the writer.
+  the writer. (Postgres exit path: the writer actor is the only
+  SQLite-forced piece — on PG concurrent writers are allowed, so the
+  actor becomes optional; jobs stay data-carrying to keep that swap a
+  dialect change.)
 - *Shutdown* (`shutdown.rs`) — tokio signal listener (SIGTERM/SIGINT) →
   `Store::close()`: sender dropped, writer drains queue,
   `PRAGMA wal_checkpoint(TRUNCATE)`, close connections, release flock →
@@ -223,8 +226,8 @@ through the read pool.
 - I2.3 SIGTERM → exit 0 < 5 s, `-wal` file truncated, restart re-opens
   without re-running DDL (log line `schema-v1-present`). *(M1.4)*
 - I2.4 Unit tests: writer rolls back the tx when a deliberate error is
-  injected mid-batch (no partial rows); read pool serves 4 concurrent
-  readers while the writer commits (WAL smoke test).
+  injected mid-batch (no partial rows); 8 concurrent readers share the
+  pool while the writer commits (WAL smoke test).
 - I2.5 A read of `app_state` during an active seed diff returns a
   consistent snapshot (test: start diff, read mid-run, no SQLITE_BUSY
   after busy_timeout).

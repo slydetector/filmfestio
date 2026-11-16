@@ -37,11 +37,12 @@ filmfestd
 │     ├── N fetch workers (16–32 / 8)      │  - token bucket (45 / 10 rps)
 │     └── bounded mpsc job + write queues  ─┘
 │
-├── writer              single task, Mutex<rusqlite::Connection>, WAL
-│                       (P1 §7 — unchanged; the *only* write path)
+├── writer              single task, async sqlx jobs (pool.begin()),
+│                       WAL (P1 §7 — unchanged; the *only* write path)
 │
-├── read pool           small pool of read-only connections for
-│                       axum handlers (WAL readers, spawn_blocking)
+├── pool                one async sqlx Pool (sqlite, WAL); the writer pins
+│                       one connection for life, axum handlers read on the
+│                       rest (native async — no spawn_blocking)
 │
 └── log sink            tracing → stdout (human-readable) + ring buffer
                         (last ~1k)
@@ -52,8 +53,8 @@ Rules that make this safe:
 
 - **One writer, always.** Every mutation (bootstrap, CDC, deletions, dead
   letters) goes through the writer task's queue. HTTP handlers never write.
-- **Reads are safe in WAL.** UI/API queries run on read-only connections in
-  `spawn_blocking`; they see a consistent snapshot even mid-crawl. The addon
+- **Reads are safe in WAL.** UI/API queries run on the shared sqlx pool
+  (native async); they see a consistent snapshot even mid-crawl. The addon
   therefore keeps serving fresh data *while* the bootstrap runs.
 - **No in-memory cache of corpus data.** SQLite is the only source of truth;
   the process is stateless beyond the DB. Restart = re-derive everything
@@ -284,9 +285,10 @@ services:
 | Embedded UI | `include_str!` (no crate) |
 | Health | axum route (no crate) |
 
-Unchanged from P1: reqwest, rusqlite (bundled), chrono, serde, thiserror,
-tracing(+subscriber), governor, clap (thin: `--port`, `--host` overrides
-only; logging via `RUST_LOG`; `--once` deferred).
+Unchanged from P1: reqwest, sqlx (sqlite, bundled; async — replaces
+rusqlite + r2d2), chrono, serde, thiserror, tracing(+subscriber), governor,
+clap (thin: `--port`, `--host` overrides only; logging via `RUST_LOG`;
+`--once` deferred).
 
 **Version rule:** none of the above carries a version in the design on
 purpose. At implementation time, every dependency is added via `cargo add`

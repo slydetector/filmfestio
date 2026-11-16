@@ -2,9 +2,11 @@ mod cli;
 mod config;
 mod log;
 mod server;
+mod shutdown;
 mod store;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use clap::Parser;
 
@@ -31,32 +33,49 @@ async fn main() {
     }
 
     let ring = log::init();
-    tracing::debug!(?cfg.port, ?cfg.host, "config resolved (env vars; CLI flags override)");
+    tracing::debug!(
+        ?cfg.port,
+        ?cfg.host,
+        ?cfg.max_seed_records,
+        "config resolved (env vars; CLI flags override)"
+    );
 
-    let store = match store::Store::open(&cfg.data_dir) {
+    // I2: lock + pool + migrations + schema gate + writer.
+    let store = match store::Store::init(&cfg, cfg.max_seed_records).await {
         Ok(s) => s,
         Err(e) => {
-            tracing::error!(%e, "failed to open database");
+            tracing::error!(%e, "store init failed");
+            // Lock contention has its own code so ops can distinguish it.
+            if matches!(e, store::StoreError::Lock { .. }) {
+                std::process::exit(3);
+            }
             std::process::exit(1);
         }
     };
-    match store.migrate() {
-        Ok(v) => tracing::info!(version = v, "database ready"),
-        Err(e) => {
-            tracing::error!(%e, "migrations failed");
-            std::process::exit(1);
-        }
-    }
+    tracing::info!(
+        data_dir = %cfg.data_dir.display(),
+        pid = std::process::id(),
+        "store ready"
+    );
 
     let state = server::AppState {
         store: Arc::new(store),
         ring,
-        started: std::time::Instant::now(),
+        started: Instant::now(),
         cfg: Arc::new(cfg),
     };
 
-    if let Err(e) = server::run(state).await {
-        tracing::error!(%e, "server exited");
-        std::process::exit(1);
+    let serve = server::run(state.clone());
+    tokio::select! {
+        r = serve => {
+            if let Err(e) = r {
+                tracing::error!(%e, "server exited");
+                std::process::exit(1);
+            }
+        }
+        _ = shutdown::wait_for_signal() => {
+            let clean = shutdown::close_within(&state.store).await;
+            std::process::exit(if clean { 0 } else { 130 });
+        }
     }
 }

@@ -1,0 +1,406 @@
+//! SQLite store (sqlx): process lock + one async pool + writer task.
+//! Reads and the writer share the pool; WAL gives concurrent readers and
+//! a serialized writer. See `init`, `writer`, `schema`.
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use fs2::FileExt;
+use sqlx::pool::PoolOptions;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteSynchronous};
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+
+use crate::config::Config;
+use crate::store::writer::{Progress, WriteJob};
+
+pub mod schema;
+pub mod writer;
+
+#[derive(Debug)]
+pub enum StoreError {
+    /// Another process holds the data-dir lock.
+    Lock {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Open(String),
+    Migrate(String),
+    NewerSchema {
+        found: i64,
+        expected: i64,
+    },
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::Lock { path, source } => write!(
+                f,
+                "another instance holds the data lock ({}); it may still be running — {source}",
+                path.display()
+            ),
+            StoreError::Open(e) => write!(f, "failed to open database: {e}"),
+            StoreError::Migrate(e) => write!(f, "migrations failed: {e}"),
+            StoreError::NewerSchema { found, expected } => write!(
+                f,
+                "database schema_version {found} is newer than this binary supports ({expected}) — rebuild"
+            ),
+        }
+    }
+}
+
+/// Max pool size: 1 pinned writer + headroom for concurrent reads.
+const POOL_MAX: u32 = 8;
+
+pub struct Store {
+    data_dir: PathBuf,
+    pool: SqlitePool,
+    /// Held for the process lifetime; dropping it (or exiting) releases
+    /// the flock. Never read — that's the point.
+    #[allow(dead_code)]
+    lock: File,
+    /// I5 subscribes for the progress UI; unused until then.
+    #[allow(dead_code)]
+    pub progress_tx: broadcast::Sender<Progress>,
+    writer_tx: Mutex<Option<mpsc::Sender<WriteJob>>>,
+    writer_join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("data_dir", &self.data_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Store {
+    /// I2 init sequence: lock → pool → migrations → schema gate → writer.
+    pub async fn init(cfg: &Config, max_seed_records: Option<u64>) -> Result<Self, StoreError> {
+        fs::create_dir_all(&cfg.data_dir).map_err(|e| StoreError::Open(e.to_string()))?;
+        let db_path = cfg.data_dir.join("filmfest.db");
+
+        // 1. Non-blocking flock on the data-dir lock file (sync call, once
+        // at boot — microseconds).
+        let lock_path = cfg.data_dir.join("filmfest.db.lock");
+        let lock = File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| StoreError::Open(e.to_string()))?;
+        lock.try_lock_exclusive().map_err(|e| StoreError::Lock {
+            path: lock_path.clone(),
+            source: e,
+        })?;
+        tracing::debug!(path = %lock_path.display(), "lock acquired");
+
+        // 2. Pool (WAL, busy_timeout, FKs).
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = PoolOptions::<sqlx::Sqlite>::new()
+            .max_connections(POOL_MAX)
+            .min_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(|e| StoreError::Open(e.to_string()))?;
+
+        // 3. Migrations (sqlx) + schema gate.
+        let pre_existing = schema::already_applied(&pool).await;
+        schema::MIGRATOR
+            .run(&pool)
+            .await
+            .map_err(|e| StoreError::Migrate(e.to_string()))?;
+        if pre_existing {
+            tracing::info!("schema-v1-present");
+        }
+        let sv: i64 = sqlx::query_scalar("SELECT schema_version FROM app_state WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .map_err(|e| StoreError::Migrate(e.to_string()))?;
+        if sv > schema::SCHEMA_VERSION {
+            return Err(StoreError::NewerSchema {
+                found: sv,
+                expected: schema::SCHEMA_VERSION,
+            });
+        }
+
+        // Stamp daemon start (daemon section of app_state).
+        sqlx::query("UPDATE app_state SET daemon_started_at = ?1 WHERE id = 1")
+            .bind(writer::unix_now_str())
+            .execute(&pool)
+            .await
+            .map_err(|e| StoreError::Open(e.to_string()))?;
+
+        // 4. Writer task.
+        let (progress_tx, _progress_rx) = broadcast::channel(64);
+        let (writer_tx, writer_join) =
+            writer::spawn(pool.clone(), progress_tx.clone(), max_seed_records);
+
+        Ok(Self {
+            data_dir: cfg.data_dir.clone(),
+            pool,
+            lock,
+            progress_tx,
+            writer_tx: Mutex::new(Some(writer_tx)),
+            writer_join: Mutex::new(Some(writer_join)),
+        })
+    }
+
+    /// Clone of the pool (cheap — Arc inside). I5 handlers + I3 jobs.
+    #[allow(dead_code)]
+    pub fn pool(&self) -> SqlitePool {
+        self.pool.clone()
+    }
+
+    /// A clone of the job sender (short-lived, per job). I3 seeds it.
+    #[allow(dead_code)]
+    pub fn writer_tx(&self) -> mpsc::Sender<WriteJob> {
+        self.writer_tx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("store closed")
+            .clone()
+    }
+
+    /// I5 progress UI.
+    #[allow(dead_code)]
+    pub fn progress_subscriber(&self) -> broadcast::Receiver<Progress> {
+        self.progress_tx.subscribe()
+    }
+
+    #[allow(dead_code)]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Clean shutdown: drain the writer, checkpoint WAL (TRUNCATE), close
+    /// the pool. The flock is released when `self` drops / the process
+    /// exits.
+    pub async fn close(&self) -> Result<(), StoreError> {
+        self.writer_tx.lock().unwrap().take();
+        let handle = {
+            let mut g = self.writer_join.lock().unwrap();
+            g.take()
+        };
+        if let Some(handle) = handle {
+            handle.await.map_err(|e| StoreError::Open(e.to_string()))?;
+        }
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StoreError::Open(e.to_string()))?;
+        self.pool.close().await;
+        tracing::info!("store closed (WAL checkpointed)");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::writer::{DiffResult, SeedRow};
+
+    fn test_cfg(dir: &Path) -> Config {
+        Config {
+            tmdb_api_key: "k".into(),
+            port: 0,
+            host: "0.0.0.0".into(),
+            data_dir: dir.to_path_buf(),
+            max_seed_records: None,
+        }
+    }
+
+    fn seed_rows(n: usize) -> Vec<SeedRow> {
+        (1..=n as i64)
+            .map(|i| SeedRow {
+                id: i,
+                popularity: i as f64,
+            })
+            .collect()
+    }
+
+    async fn send_seed(
+        s: &Store,
+        rows: Vec<SeedRow>,
+    ) -> tokio::sync::oneshot::Receiver<Result<u64, String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        s.writer_tx()
+            .send(WriteJob::LoadSeed { rows, reply: tx })
+            .await
+            .unwrap();
+        rx
+    }
+
+    #[tokio::test]
+    async fn init_migrates_and_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
+        // All tables present.
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tmdb_seed_ids'",
+        )
+        .fetch_one(&s.pool())
+        .await
+        .unwrap();
+        assert_eq!(tables, 1);
+        s.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lock_contention_fails_second_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let _first = Store::init(&test_cfg(dir.path()), None).await.unwrap();
+        let err = Store::init(&test_cfg(dir.path()), None).await.unwrap_err();
+        assert!(matches!(err, StoreError::Lock { .. }), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn schema_gate_rejects_newer_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
+        sqlx::query("UPDATE app_state SET schema_version = 99 WHERE id = 1")
+            .execute(&s.pool())
+            .await
+            .unwrap();
+        s.close().await.unwrap();
+        drop(s); // release the flock before re-init
+        let err = Store::init(&test_cfg(dir.path()), None).await.unwrap_err();
+        assert!(
+            matches!(err, StoreError::NewerSchema { found: 99, .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_seed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
+        let rx = send_seed(&s, seed_rows(7)).await;
+        assert_eq!(rx.await.unwrap().unwrap(), 7);
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tmdb_seed_ids")
+            .fetch_one(&s.pool())
+            .await
+            .unwrap();
+        assert_eq!(n, 7);
+        s.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn load_seed_respects_max_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(dir.path());
+        let s = Store::init(&cfg, Some(3)).await.unwrap();
+        let rx = send_seed(&s, seed_rows(10)).await;
+        assert_eq!(rx.await.unwrap().unwrap(), 3);
+        s.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn load_seed_replaces_previous() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
+        let rx = send_seed(&s, seed_rows(5)).await;
+        assert_eq!(rx.await.unwrap().unwrap(), 5);
+        let rx = send_seed(&s, seed_rows(2)).await;
+        assert_eq!(rx.await.unwrap().unwrap(), 2);
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tmdb_seed_ids")
+            .fetch_one(&s.pool())
+            .await
+            .unwrap();
+        assert_eq!(n, 2);
+        s.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn seed_diff_deletes_vanished_movies() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
+        // Pre-existing movies: 1, 2, 3.
+        for id in 1..=3i64 {
+            sqlx::query(
+                "INSERT INTO tmdb_movies (id, title, details_json, fetch_status, present_in_seed) VALUES (?1, ?2, '{}', 'not_fetched', 1)",
+            )
+            .bind(id)
+            .bind(format!("T{id}"))
+            .execute(&s.pool())
+            .await
+            .unwrap();
+        }
+        // New seed contains only movie 2.
+        let rx = send_seed(
+            &s,
+            vec![SeedRow {
+                id: 2,
+                popularity: 0.5,
+            }],
+        )
+        .await;
+        rx.await.unwrap().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        s.writer_tx()
+            .send(WriteJob::ApplySeedDiff {
+                seed_date: "2026-02-09".into(),
+                seed_file: "kaggle_v11".into(),
+                row_count: 1,
+                run_started_at: std::time::Instant::now(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        let diff: DiffResult = rx.await.unwrap().unwrap();
+        assert_eq!(diff.deletions, 2);
+        // app_state updated + tmdb_runs row written.
+        let (file, count): (String, i64) =
+            sqlx::query_as("SELECT seed_file, seed_row_count FROM app_state WHERE id = 1")
+                .fetch_one(&s.pool())
+                .await
+                .unwrap();
+        assert_eq!((file, count), ("kaggle_v11".to_string(), 1));
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tmdb_runs WHERE kind='seed'")
+            .fetch_one(&s.pool())
+            .await
+            .unwrap();
+        assert_eq!(runs, 1);
+        // Only movie 2 survives.
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM tmdb_movies ORDER BY id")
+            .fetch_all(&s.pool())
+            .await
+            .unwrap();
+        assert_eq!(ids, vec![2]);
+        s.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_reads_share_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let pool = s.pool();
+                tokio::spawn(async move {
+                    let v: i64 =
+                        sqlx::query_scalar("SELECT schema_version FROM app_state WHERE id = 1")
+                            .fetch_one(&pool)
+                            .await
+                            .unwrap();
+                    (i, v)
+                })
+            })
+            .collect();
+        for h in handles {
+            let (i, v) = h.await.unwrap();
+            assert_eq!(v, 1, "task {i}");
+        }
+        s.close().await.unwrap();
+    }
+}

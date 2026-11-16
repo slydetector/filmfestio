@@ -32,6 +32,9 @@ AGENTS.md      This file
 - **No commits without explicit user review.** Agents do not commit code
   (or any files) to git. Work is presented as a diff/summary for review;
   the user commits, or explicitly approves a specific commit.
+- **No test results in commit messages.** Messages describe the change, not
+  verification status — test/smoke outcomes belong in the review reply, not
+  in git history.
 - **Surface agent-made decisions as "decisions to revisit".** When an
   agent decides something the user did not explicitly choose (naming,
   defaults, scope cuts, crate choice, patterns), it must list it under a

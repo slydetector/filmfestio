@@ -83,18 +83,19 @@ mod tests {
 
     async fn test_state() -> AppState {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
-        store.migrate().unwrap();
+        let cfg = Config {
+            tmdb_api_key: "k".into(),
+            port: 7000,
+            host: "127.0.0.1".into(),
+            data_dir: dir.path().to_path_buf(),
+            max_seed_records: None,
+        };
+        let store = Store::init(&cfg, cfg.max_seed_records).await.unwrap();
         AppState {
             store: Arc::new(store),
             ring: Arc::new(std::sync::Mutex::new(Default::default())),
             started: Instant::now(),
-            cfg: Arc::new(Config {
-                tmdb_api_key: "k".into(),
-                port: 7000,
-                host: "127.0.0.1".into(),
-                data_dir: dir.path().to_path_buf(),
-            }),
+            cfg: Arc::new(cfg),
         }
     }
 

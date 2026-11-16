@@ -6,6 +6,7 @@
 //! | `FILMFEST_PORT`     | `7000`        | HTTP bind port                   |
 //! | `FILMFEST_HOST`     | `0.0.0.0`     | HTTP bind host                   |
 //! | `FILMFEST_DATA_DIR` | `filmfest-data/` | Data dir (SQLite db lives here)|
+//! | `FILMFEST_MAX_SEED_RECORDS` | (unset = all) | Dev/testing: process only the first N seed records |
 //!
 //! Logging: `RUST_LOG` only (default `debug`) — no project-specific variable.
 
@@ -19,6 +20,9 @@ pub struct Config {
     pub port: u16,
     pub host: String,
     pub data_dir: PathBuf,
+    /// `None` = whole seed file. `Some(n)` = first n records only
+    /// (dev/testing — the real seed is 1.3M lines).
+    pub max_seed_records: Option<u64>,
 }
 
 type Lookup = dyn Fn(&str) -> Option<String>;
@@ -37,14 +41,29 @@ impl Config {
         let host = look("FILMFEST_HOST").unwrap_or_else(|| "0.0.0.0".into());
         let data_dir =
             PathBuf::from(look("FILMFEST_DATA_DIR").unwrap_or_else(|| "filmfest-data/".into()));
+        let max_seed_records = parse_opt_u64(look, "FILMFEST_MAX_SEED_RECORDS")?;
 
         Ok(Self {
             tmdb_api_key,
             port,
             host,
             data_dir,
+            max_seed_records,
         })
     }
+}
+
+fn parse_opt_u64(look: &Lookup, key: &str) -> Result<Option<u64>, String> {
+    let Some(v) = look(key) else {
+        return Ok(None);
+    };
+    if v.trim().is_empty() {
+        return Ok(None);
+    }
+    v.trim()
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| format!("{key} must be a positive integer record count, got `{v}`"))
 }
 
 fn parse_u16(look: &Lookup, key: &str, default: u16) -> Result<u16, String> {
@@ -101,6 +120,20 @@ mod tests {
     fn empty_api_key_fails() {
         let e = cfg(&[("TMDB_API_KEY", "  ")]).unwrap_err();
         assert!(e.contains("TMDB_API_KEY"), "{e}");
+    }
+
+    #[test]
+    fn max_seed_records_parse() {
+        let c = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_MAX_SEED_RECORDS", "500")]).unwrap();
+        assert_eq!(c.max_seed_records, Some(500));
+        let c = cfg(&[("TMDB_API_KEY", "k")]).unwrap();
+        assert_eq!(c.max_seed_records, None);
+    }
+
+    #[test]
+    fn bad_max_seed_records_fails() {
+        let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_MAX_SEED_RECORDS", "many")]).unwrap_err();
+        assert!(e.contains("FILMFEST_MAX_SEED_RECORDS"), "{e}");
     }
 
     #[test]
