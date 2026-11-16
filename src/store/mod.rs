@@ -135,7 +135,7 @@ impl Store {
 
         // Stamp daemon start (daemon section of app_state).
         sqlx::query("UPDATE app_state SET daemon_started_at = ?1 WHERE id = 1")
-            .bind(writer::unix_now_str())
+            .bind(writer::now_utc_str())
             .execute(&pool)
             .await
             .map_err(|e| StoreError::Open(e.to_string()))?;
@@ -352,7 +352,7 @@ mod tests {
                 seed_date: "2026-02-09".into(),
                 seed_file: "kaggle_v11".into(),
                 row_count: 1,
-                run_started_at: std::time::Instant::now(),
+                run_started: jiff::Timestamp::now(),
                 reply: tx,
             })
             .await

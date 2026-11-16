@@ -1,14 +1,10 @@
 mod cli;
-mod config;
-mod log;
-mod server;
-mod shutdown;
-mod store;
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use clap::Parser;
+use filmfest::{config, log, server, shutdown, store};
 
 #[tokio::main]
 async fn main() {
@@ -40,7 +36,8 @@ async fn main() {
         "config resolved (env vars; CLI flags override)"
     );
 
-    // I2: lock + pool + migrations + schema gate + writer.
+    // I2: lock + pool + migrations + schema gate + writer. I3/I4/I5 add
+    // seed acquisition and the state machine around this.
     let store = match store::Store::init(&cfg, cfg.max_seed_records).await {
         Ok(s) => s,
         Err(e) => {

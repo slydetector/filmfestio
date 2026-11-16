@@ -58,7 +58,7 @@ A `status` surface and `app_state` bookkeeping round it out (section 9).
 | Async runtime      | `tokio` (full features) | standard |
 | HTTP client        | `reqwest` (rustls-tls, gzip) | streaming seed download + API; auto-decompresses the `.json.gz` |
 | SQLite             | `sqlx` (sqlite, bundled; async) | async-native (no `spawn_blocking` around the DB); one pool serves the writer + reads; migrations built in. (Chosen over `rusqlite`+`r2d2` during M1 — the sync stack fit the writer but forced `spawn_blocking` everywhere else.) |
-| Dates              | `chrono`         | seed-date arithmetic, ISO8601 |
+| Dates              | `jiff`           | seed-date arithmetic, ISO8601. (Switched from `chrono` during M1.I3: jiff 1.0 has a stable, non-churning API surface — no deprecated-alias churn. sqlx has no native jiff types, so dates are stored as ISO-8601 TEXT and converted at the boundary.) |
 | Serde              | `serde`, `serde_json` | API responses, NDJSON seed lines |
 | Rate limiting      | `governor` (or a ~30-line hand-rolled token bucket) | shared 45 rps bucket; hand-rolled is a fine fallback if the API churn bothers us |
 | CLI                | `clap` (derive)  | subcommands + flags |

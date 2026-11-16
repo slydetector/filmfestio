@@ -3,8 +3,7 @@
 //! via `pool.begin()`). Results flow back over a oneshot; progress is
 //! broadcast for the UI (I5).
 
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
+use jiff::Timestamp;
 use sqlx::sqlite::{SqliteArguments, SqlitePool};
 use sqlx::{Arguments, Executor, Pool};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -36,7 +35,7 @@ pub enum WriteJob {
         seed_date: String,
         seed_file: String,
         row_count: u64,
-        run_started_at: Instant,
+        run_started: Timestamp,
         reply: oneshot::Sender<Result<DiffResult, String>>,
     },
     SetMode {
@@ -101,12 +100,11 @@ async fn handle_job(
             seed_date,
             seed_file,
             row_count,
-            run_started_at,
+            run_started,
             reply,
         } => {
-            let _ = reply.send(
-                apply_seed_diff(pool, &seed_date, &seed_file, row_count, run_started_at).await,
-            );
+            let _ = reply
+                .send(apply_seed_diff(pool, &seed_date, &seed_file, row_count, run_started).await);
         }
         WriteJob::SetMode { at, reply, .. } => {
             let _ = reply.send(set_mode(pool, &at).await);
@@ -167,7 +165,7 @@ async fn apply_seed_diff(
     seed_date: &str,
     seed_file: &str,
     row_count: u64,
-    run_started_at: Instant,
+    run_started: Timestamp,
 ) -> Result<DiffResult, String> {
     // tx A: flip both directions.
     {
@@ -206,9 +204,10 @@ async fn apply_seed_diff(
 
     // tx C: app_state seed columns + tmdb_runs row.
     {
-        let now = unix_now() as i64;
-        let duration_ms = run_started_at.elapsed().as_millis() as i64;
-        let started = now - run_started_at.elapsed().as_secs() as i64;
+        let now = Timestamp::now();
+        let duration_ms = (now - run_started).abs().as_millis_f64() as i64;
+        let now_s = iso_utc(now);
+        let started_s = iso_utc(run_started);
         let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query(
             "UPDATE app_state SET
@@ -218,7 +217,7 @@ async fn apply_seed_diff(
         .bind(seed_date)
         .bind(seed_file)
         .bind(row_count as i64)
-        .bind(format_unix_secs(now as u64))
+        .bind(&now_s)
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
@@ -226,8 +225,8 @@ async fn apply_seed_diff(
             "INSERT INTO tmdb_runs (kind, started_at, finished_at, ids, deletions, deleted_ids, duration_ms, detail)
              VALUES ('seed', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
-        .bind(format_unix_secs(started as u64))
-        .bind(format_unix_secs(now as u64))
+        .bind(&started_s)
+        .bind(&now_s)
         .bind(row_count as i64)
         .bind(deletions as i64)
         .bind(serde_json::to_string(&deleted_sample).map_err(|e| e.to_string())?)
@@ -254,34 +253,15 @@ async fn set_mode(pool: &SqlitePool, at: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Current unix seconds (UTC).
-pub fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+/// Format a timestamp as UTC ISO-8601 (second precision).
+fn iso_utc(ts: Timestamp) -> String {
+    ts.to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .datetime()
+        .strftime("[%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
 }
 
-/// Current time as UTC ISO-8601 (second precision).
-pub fn unix_now_str() -> String {
-    format_unix_secs(unix_now())
-}
-
-/// Format unix seconds as YYYY-MM-DDTHH:MM:SSZ (UTC) — civil calendar
-/// algorithm (Howard Hinnant's).
-fn format_unix_secs(secs: u64) -> String {
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    let z = days as i64 + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if mo <= 2 { y + 1 } else { y };
-    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, mo, d, h, m, s)
+/// Current UTC time as ISO-8601 (second precision).
+pub fn now_utc_str() -> String {
+    iso_utc(Timestamp::now())
 }

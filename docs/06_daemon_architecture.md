@@ -286,7 +286,7 @@ services:
 | Health | axum route (no crate) |
 
 Unchanged from P1: reqwest, sqlx (sqlite, bundled; async — replaces
-rusqlite + r2d2), chrono, serde, thiserror, tracing(+subscriber), governor,
+rusqlite + r2d2), jiff, serde, thiserror, tracing(+subscriber), governor,
 clap (thin: `--port`, `--host` overrides only; logging via `RUST_LOG`;
 `--once` deferred).
 

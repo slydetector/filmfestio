@@ -257,7 +257,10 @@ testable in isolation against fixtures and the live export.
   5xx/network → retry ×3 with 5 s/15 s/45 s + jitter **for that date**,
   then next date; every date exhausted → `SeedAcquisitionError { tried:
   [(date, status|error), …] }`. Result: `SeedFile { date, url, path,
-  bytes }`.
+  bytes }`. **Decision (2026-11-16):** the `tried` status records the
+  bare HTTP status code (e.g. `"404"`), not the reason phrase ("404
+  Not Found") — the code is the stable contract; the phrase is
+  server-dependent prose and tests should assert on the code only.
 - *Parse* — `flate2` GzDecoder → line-by-line (BufRead, no full-file
   materialization) → serde per line into `SeedRow { id: i64, popularity:
   f64 }` (`adult`/`original_title`/`video` dropped — unused downstream;

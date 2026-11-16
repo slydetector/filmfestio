@@ -35,6 +35,9 @@ AGENTS.md      This file
 - **No test results in commit messages.** Messages describe the change, not
   verification status — test/smoke outcomes belong in the review reply, not
   in git history.
+- **No increment names in test names.** Test names describe behavior,
+  not the M1.I3-style increment that added them — increments are a
+  planning artifact and go stale.
 - **Surface agent-made decisions as "decisions to revisit".** When an
   agent decides something the user did not explicitly choose (naming,
   defaults, scope cuts, crate choice, patterns), it must list it under a
@@ -60,7 +63,7 @@ AGENTS.md      This file
 ### Technical direction (decided 2026-11-16 — no longer tentative)
 
 - **Rust**, latest stable toolchain, edition 2024. Single binary `filmfestd`
-  + lib. Crates: tokio, reqwest, rusqlite (bundled), axum, serde, chrono,
+  + lib. Crates: tokio, reqwest, sqlx (sqlite, bundled), axum, serde, jiff,
   clap, thiserror, tracing(+subscriber), governor, flock — the full
   table is in `docs/06_daemon_architecture.md` §8.
 - **Crate versions are never pinned in the docs.** At implementation time,
