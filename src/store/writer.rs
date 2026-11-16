@@ -36,7 +36,18 @@ pub enum WriteJob {
         seed_file: String,
         row_count: u64,
         run_started: Timestamp,
+        /// Full detail JSON (`{status, tried_dates, attempts, malformed,
+        /// samples}`) — built by the ingest pipeline (I4).
+        detail: String,
         reply: oneshot::Sender<Result<DiffResult, String>>,
+    },
+    /// Record a failed run (acquisition failed, or ingest failed before
+    /// the ApplySeedDiff tx committed): a tmdb_runs row with status=failed
+    /// in `detail`; app_state stays at the last good seed.
+    RecordRunFailure {
+        started: Timestamp,
+        detail: String,
+        reply: oneshot::Sender<Result<(), String>>,
     },
     SetMode {
         mode: String,
@@ -101,10 +112,27 @@ async fn handle_job(
             seed_file,
             row_count,
             run_started,
+            detail,
             reply,
         } => {
-            let _ = reply
-                .send(apply_seed_diff(pool, &seed_date, &seed_file, row_count, run_started).await);
+            let _ = reply.send(
+                apply_seed_diff(
+                    pool,
+                    &seed_date,
+                    &seed_file,
+                    row_count,
+                    run_started,
+                    &detail,
+                )
+                .await,
+            );
+        }
+        WriteJob::RecordRunFailure {
+            started,
+            detail,
+            reply,
+        } => {
+            let _ = reply.send(record_run_failure(pool, started, &detail).await);
         }
         WriteJob::SetMode { at, reply, .. } => {
             let _ = reply.send(set_mode(pool, &at).await);
@@ -166,6 +194,7 @@ async fn apply_seed_diff(
     seed_file: &str,
     row_count: u64,
     run_started: Timestamp,
+    detail: &str,
 ) -> Result<DiffResult, String> {
     // tx A: flip both directions.
     {
@@ -231,7 +260,7 @@ async fn apply_seed_diff(
         .bind(deletions as i64)
         .bind(serde_json::to_string(&deleted_sample).map_err(|e| e.to_string())?)
         .bind(duration_ms)
-        .bind(seed_file)
+        .bind(detail)
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
@@ -242,6 +271,30 @@ async fn apply_seed_diff(
         deletions,
         deleted_sample,
     })
+}
+
+/// One row per pipeline execution — here: a run that failed before any
+/// seed transaction committed. `detail` carries `{"status":"failed",
+/// "error": …}`; app_state is untouched.
+async fn record_run_failure(
+    pool: &SqlitePool,
+    started: Timestamp,
+    detail: &str,
+) -> Result<(), String> {
+    let now = Timestamp::now();
+    let duration_ms = (now - started).abs().as_millis_f64() as i64;
+    sqlx::query(
+        "INSERT INTO tmdb_runs (kind, started_at, finished_at, duration_ms, detail)
+         VALUES ('seed', ?1, ?2, ?3, ?4)",
+    )
+    .bind(iso_utc(started))
+    .bind(iso_utc(now))
+    .bind(duration_ms)
+    .bind(detail)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 async fn set_mode(pool: &SqlitePool, at: &str) -> Result<(), String> {

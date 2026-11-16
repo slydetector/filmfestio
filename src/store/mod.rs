@@ -353,6 +353,7 @@ mod tests {
                 seed_file: "kaggle_v11".into(),
                 row_count: 1,
                 run_started: jiff::Timestamp::now(),
+                detail: "{\"status\":\"ok\"}".into(),
                 reply: tx,
             })
             .await

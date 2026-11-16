@@ -3,6 +3,7 @@
 
 pub mod dates;
 pub mod download;
+pub mod ingest;
 pub mod parse;
 
 /// Base URL of the TMDB daily seed export bucket (researched
@@ -30,16 +31,19 @@ pub enum SeedError {
 }
 
 /// Acquire the seed file for the first available date in the plan, then
-/// parse it. `requested` is the requested date (None = today, UTC).
+/// parse it. `base` is the export-bucket root (production:
+/// [`SEED_BASE_URL`]; tests: a local stub). `requested` is the requested
+/// date (None = today, UTC).
 pub async fn acquire(
     client: &reqwest::Client,
     data_dir: &Path,
+    base: &str,
     requested: Option<Date>,
     today: Date,
     opts: &download::DownloadOpts,
 ) -> Result<AcquiredSeed, SeedError> {
     let plan = dates::plan_dates(requested, today);
-    let file = download::download(client, data_dir, SEED_BASE_URL, &plan, opts)
+    let file = download::download(client, data_dir, base, &plan, opts)
         .await
         .map_err(SeedError::Acquisition)?;
     let parsed = parse::parse_seed(&file.path).map_err(SeedError::Parse)?;

@@ -1,10 +1,9 @@
-//! I3.2 / I3.4: seed download against a local stub HTTP server — no
-//! network. The stub serves per-path response sequences (so
-//! 500,500,200 on one date works) and can truncate a body mid-stream.
+//! Seed download against the local stub server (tests/common): date
+//! fallback, retries, .part handling, reuse.
 
-use std::collections::VecDeque;
-use std::net::SocketAddr;
+mod common;
 
+use common::{Stub, resp, truncated};
 use filmfest::seed::download::{DateOutcome, DownloadOpts, SeedFile, download};
 use jiff::civil::Date;
 
@@ -15,114 +14,6 @@ fn d(y: i16, m: i8, day: i8) -> Date {
 fn path_for(date: &Date) -> String {
     date.strftime("/p/exports/movie_ids_%m_%d_%Y.json.gz")
         .to_string()
-}
-
-#[derive(Clone)]
-struct Resp {
-    status: u16,
-    body: Vec<u8>,
-    /// Write only the first half of `body` but keep the full
-    /// Content-Length → client sees a truncated stream.
-    truncate: bool,
-}
-
-struct Stub {
-    addr: SocketAddr,
-    routes: std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, VecDeque<Resp>>>>,
-}
-
-impl Stub {
-    async fn spawn() -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let routes: std::sync::Arc<
-            tokio::sync::Mutex<std::collections::HashMap<String, VecDeque<Resp>>>,
-        > = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-        let routes_cl = routes.clone();
-        tokio::spawn(async move {
-            loop {
-                let (sock, _) = match listener.accept().await {
-                    Ok(x) => x,
-                    Err(_) => break,
-                };
-                let routes = routes_cl.clone();
-                tokio::spawn(async move {
-                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    let mut io = sock;
-                    let mut buf = [0u8; 1024];
-                    // Read until end of request headers.
-                    let mut req = Vec::new();
-                    loop {
-                        let n = io.read(&mut buf).await.unwrap();
-                        if n == 0 {
-                            break;
-                        }
-                        req.extend_from_slice(&buf[..n]);
-                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
-                            break;
-                        }
-                        if req.len() > 64 * 1024 {
-                            break;
-                        }
-                    }
-                    let line = std::str::from_utf8(&req)
-                        .unwrap()
-                        .lines()
-                        .next()
-                        .unwrap_or("");
-                    let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-                    let (status, body, truncate) = {
-                        let mut routes = routes.lock().await;
-                        if let Some(q) = routes.get_mut(&path) {
-                            if let Some(r) = q.pop_front() {
-                                (r.status, r.body, r.truncate)
-                            } else {
-                                (404, b"gone".to_vec(), false)
-                            }
-                        } else {
-                            (404, b"gone".to_vec(), false)
-                        }
-                    };
-                    let write_len = if truncate { body.len() / 2 } else { body.len() };
-                    let resp = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = io.write_all(resp.as_bytes()).await;
-                    let _ = io.write_all(&body[..write_len]).await;
-                    let _ = io.shutdown().await;
-                });
-            }
-        });
-        Self { addr, routes }
-    }
-
-    async fn set(&self, path: &str, resps: Vec<Resp>) {
-        self.routes
-            .lock()
-            .await
-            .insert(path.to_string(), resps.into());
-    }
-
-    fn base(&self) -> String {
-        format!("http://{}/p/exports/", self.addr)
-    }
-}
-
-fn resp(status: u16, body: &[u8]) -> Resp {
-    Resp {
-        status,
-        body: body.to_vec(),
-        truncate: false,
-    }
-}
-
-fn truncated(status: u16, body: &[u8]) -> Resp {
-    Resp {
-        status,
-        body: body.to_vec(),
-        truncate: true,
-    }
 }
 
 #[tokio::test]
