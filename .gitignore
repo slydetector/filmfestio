@@ -1,0 +1,6 @@
+/target
+/tmp
+/filmfest-data/
+chrome-mcp-profile/
+mitm_mcp_traffic.db
+.env
