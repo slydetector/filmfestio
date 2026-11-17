@@ -2,6 +2,7 @@
 //! Library surface for integration tests; the binary is `src/main.rs`.
 
 pub mod config;
+pub mod crawl;
 pub mod log;
 pub mod ratelimit;
 pub mod seed;
