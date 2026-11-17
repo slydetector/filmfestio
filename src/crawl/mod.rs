@@ -1,4 +1,5 @@
-//! Crawl: the M2 fetch pipeline. I3 = planner (which ids, in what order),
-//! I5 = pool (workers + per-request lifecycle), I6 = orchestration.
+//! Crawl: the M2 fetch pipeline — the planner decides which ids to fetch and
+//! in what order; the pool runs the workers and per-request lifecycle;
+//! orchestration wires it into the daemon.
 
 pub mod planner;

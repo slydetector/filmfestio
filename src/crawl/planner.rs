@@ -1,4 +1,4 @@
-//! Job planner (I3) — decides *which* ids to fetch and *in what order*, from
+//! Job planner — decides *which* ids to fetch and *in what order*, from
 //! the DB. The resumability primitive: a run (or re-seed) fetches only the
 //! ids with no fetched `tmdb_movies` row. Ordering is popularity-descending,
 //! so the highest-value coverage lands early if the run is interrupted.

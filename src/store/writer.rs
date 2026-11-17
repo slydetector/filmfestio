@@ -3,6 +3,7 @@
 //! via `pool.begin()`). Results flow back over a oneshot; progress is
 //! broadcast for the UI.
 
+use crate::tmdb::MoviePayload;
 use jiff::Timestamp;
 use sqlx::sqlite::{SqliteArguments, SqlitePool};
 use sqlx::{Arguments, Executor, Pool};
@@ -28,8 +29,8 @@ pub struct Progress {
     pub phase: &'static str,
 }
 
-/// Job enum. `LoadSeedStream`/`ApplySeedDiff` seed the corpus; `SetMode`
-/// flips the daemon mode.
+/// Job enum. `LoadSeedStream`/`ApplySeedDiff` seed the corpus;
+/// `UpsertMovie` persists one crawled movie; `SetMode` flips the daemon mode.
 #[allow(dead_code)]
 pub enum WriteJob {
     /// Streamed seed load: consumes `batches` until the sender drops
@@ -61,6 +62,15 @@ pub enum WriteJob {
     SetMode {
         mode: String,
         at: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Upsert one movie (content + `updated_at`/`updated_by`) and replace its
+    /// `tmdb_releases` rows in one committed transaction. Only a 200 payload
+    /// arrives (a 404/failure writes nothing).
+    UpsertMovie {
+        /// Boxed so the enum stays small (this variant's payload is large
+        /// relative to the others; it is also sent over a bounded channel).
+        payload: Box<MoviePayload>,
         reply: oneshot::Sender<Result<(), String>>,
     },
 }
@@ -131,6 +141,9 @@ async fn handle_job(
         }
         WriteJob::SetMode { at, reply, .. } => {
             let _ = reply.send(set_mode(pool, &at).await);
+        }
+        WriteJob::UpsertMovie { payload, reply } => {
+            let _ = reply.send(upsert_movie(pool, *payload).await);
         }
     }
     Ok(())
@@ -296,6 +309,100 @@ async fn set_mode(pool: &SqlitePool, at: &str) -> Result<(), String> {
         .execute(pool)
         .await
         .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// One movie, one committed transaction. Upsert the `tmdb_movies` row
+/// (content + `updated_at = now`, `updated_by = 'crawl'`), then replace its
+/// `tmdb_releases` via delete-then-insert (handles rows added *and* removed
+/// between fetches). Any mid-transaction error rolls back the whole movie,
+/// leaving it exactly as it was.
+async fn upsert_movie(pool: &SqlitePool, payload: MoviePayload) -> Result<(), String> {
+    let m = &payload.movie;
+    let now = now_utc_str();
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+
+    sqlx::query(
+        "INSERT INTO tmdb_movies (
+            id, title, original_title, original_language, movie_status, release_date,
+            runtime, video, imdb_id, vote_average, vote_count, popularity, overview,
+            tagline, genres, production_companies, production_countries, spoken_languages,
+            budget, revenue, homepage, poster_path, backdrop_path, details_json,
+            updated_at, updated_by
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, 'crawl'
+         )
+         ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title, original_title = excluded.original_title,
+            original_language = excluded.original_language, movie_status = excluded.movie_status,
+            release_date = excluded.release_date, runtime = excluded.runtime,
+            video = excluded.video, imdb_id = excluded.imdb_id,
+            vote_average = excluded.vote_average, vote_count = excluded.vote_count,
+            popularity = excluded.popularity, overview = excluded.overview,
+            tagline = excluded.tagline, genres = excluded.genres,
+            production_companies = excluded.production_companies,
+            production_countries = excluded.production_countries,
+            spoken_languages = excluded.spoken_languages, budget = excluded.budget,
+            revenue = excluded.revenue, homepage = excluded.homepage,
+            poster_path = excluded.poster_path, backdrop_path = excluded.backdrop_path,
+            details_json = excluded.details_json, updated_at = excluded.updated_at,
+            updated_by = excluded.updated_by",
+    )
+    .bind(m.id)
+    .bind(&m.title)
+    .bind(&m.original_title)
+    .bind(&m.original_language)
+    .bind(&m.movie_status)
+    .bind(&m.release_date)
+    .bind(m.runtime)
+    .bind(m.video)
+    .bind(&m.imdb_id)
+    .bind(m.vote_average)
+    .bind(m.vote_count)
+    .bind(m.popularity)
+    .bind(&m.overview)
+    .bind(&m.tagline)
+    .bind(&m.genres)
+    .bind(&m.production_companies)
+    .bind(&m.production_countries)
+    .bind(&m.spoken_languages)
+    .bind(m.budget)
+    .bind(m.revenue)
+    .bind(&m.homepage)
+    .bind(&m.poster_path)
+    .bind(&m.backdrop_path)
+    .bind(&m.details_json)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    sqlx::query("DELETE FROM tmdb_releases WHERE movie_id = ?1")
+        .bind(m.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !payload.releases.is_empty() {
+        const RELEASE_SQL: &str = "INSERT INTO tmdb_releases \
+            (movie_id, country, release_date, type, certification, note) \
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+        for r in &payload.releases {
+            sqlx::query(RELEASE_SQL)
+                .bind(m.id)
+                .bind(&r.country)
+                .bind(&r.release_date)
+                .bind(r.release_type)
+                .bind(&r.certification)
+                .bind(&r.note)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(())
 }
 

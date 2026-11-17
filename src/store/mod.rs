@@ -218,6 +218,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::store::writer::{DiffResult, SeedRow};
+    use crate::tmdb::{MovieCols, MoviePayload, ReleaseRow};
 
     fn test_cfg(dir: &Path) -> Config {
         Config {
@@ -425,6 +426,228 @@ mod tests {
             let (i, v) = h.await.unwrap();
             assert_eq!(v, 1, "task {i}");
         }
+        s.close().await.unwrap();
+    }
+
+    // --- UpsertMovie (one movie, one committed transaction) ---
+
+    fn movie_payload(id: i64, title: &str) -> MoviePayload {
+        MoviePayload {
+            movie: MovieCols {
+                id,
+                title: Some(title.to_string()),
+                original_title: Some(format!("orig-{title}")),
+                original_language: Some("fr".into()),
+                movie_status: Some("Released".into()),
+                release_date: Some("2022-01-15".into()),
+                runtime: Some(110),
+                video: false,
+                imdb_id: Some(format!("tt{id}")),
+                vote_average: Some(7.5),
+                vote_count: Some(42),
+                popularity: Some(3.2),
+                overview: Some("about".into()),
+                tagline: None,
+                genres: "Drama".into(),
+                production_companies: "".into(),
+                production_countries: "FR".into(),
+                spoken_languages: "fr".into(),
+                budget: Some(1_000_000),
+                revenue: None,
+                homepage: None,
+                poster_path: Some("/p.jpg".into()),
+                backdrop_path: None,
+                details_json: format!("{{\"id\":{id}}}"),
+            },
+            releases: vec![
+                ReleaseRow {
+                    country: "FR".into(),
+                    release_date: "2022-01-10".into(),
+                    release_type: 1,
+                    certification: "".into(),
+                    note: "premiere".into(),
+                },
+                ReleaseRow {
+                    country: "US".into(),
+                    release_date: "2022-02-01".into(),
+                    release_type: 3,
+                    certification: "R".into(),
+                    note: "".into(),
+                },
+            ],
+        }
+    }
+
+    async fn upsert(
+        s: &Store,
+        payload: MoviePayload,
+    ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        s.writer_tx()
+            .send(WriteJob::UpsertMovie {
+                payload: Box::new(payload),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        rx
+    }
+
+    #[tokio::test]
+    async fn upsert_new_inserts_movie_and_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
+        upsert(&s, movie_payload(100, "Minotaure"))
+            .await
+            .await
+            .unwrap()
+            .unwrap();
+
+        let title: Option<String> =
+            sqlx::query_scalar("SELECT title FROM tmdb_movies WHERE id=100")
+                .fetch_one(&s.pool())
+                .await
+                .unwrap();
+        assert_eq!(title.as_deref(), Some("Minotaure"));
+        let updated_by: String =
+            sqlx::query_scalar("SELECT updated_by FROM tmdb_movies WHERE id=100")
+                .fetch_one(&s.pool())
+                .await
+                .unwrap();
+        assert_eq!(updated_by, "crawl");
+        let updated_at: String =
+            sqlx::query_scalar("SELECT updated_at FROM tmdb_movies WHERE id=100")
+                .fetch_one(&s.pool())
+                .await
+                .unwrap();
+        assert!(!updated_at.is_empty());
+        let nrel: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tmdb_releases WHERE movie_id=100")
+            .fetch_one(&s.pool())
+            .await
+            .unwrap();
+        assert_eq!(nrel, 2);
+        s.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upsert_update_replaces_row_not_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
+        upsert(&s, movie_payload(200, "First"))
+            .await
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut p2 = movie_payload(200, "Second");
+        p2.releases = vec![ReleaseRow {
+            country: "US".into(),
+            release_date: "2022-05-05".into(),
+            release_type: 1,
+            certification: "".into(),
+            note: "".into(),
+        }];
+        upsert(&s, p2).await.await.unwrap().unwrap();
+
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tmdb_movies WHERE id=200")
+            .fetch_one(&s.pool())
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "one row, not duplicated");
+        let title: Option<String> =
+            sqlx::query_scalar("SELECT title FROM tmdb_movies WHERE id=200")
+                .fetch_one(&s.pool())
+                .await
+                .unwrap();
+        assert_eq!(title.as_deref(), Some("Second"), "row updated");
+        let nrel: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tmdb_releases WHERE movie_id=200")
+            .fetch_one(&s.pool())
+            .await
+            .unwrap();
+        assert_eq!(nrel, 1, "releases fully replaced");
+        s.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upsert_removes_releases_deleted_between_fetches() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
+        upsert(&s, movie_payload(300, "M"))
+            .await
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Second fetch drops the FR premiere row (delete-then-insert).
+        let mut p2 = movie_payload(300, "M");
+        p2.releases = vec![ReleaseRow {
+            country: "US".into(),
+            release_date: "2022-02-01".into(),
+            release_type: 3,
+            certification: "R".into(),
+            note: "".into(),
+        }];
+        upsert(&s, p2).await.await.unwrap().unwrap();
+
+        let gone: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tmdb_releases WHERE movie_id=300 AND country='FR'",
+        )
+        .fetch_one(&s.pool())
+        .await
+        .unwrap();
+        assert_eq!(gone, 0, "removed release row is gone");
+        let kept: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tmdb_releases WHERE movie_id=300 AND country='US' AND type=3",
+        )
+        .fetch_one(&s.pool())
+        .await
+        .unwrap();
+        assert_eq!(kept, 1, "kept release row remains");
+        s.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upsert_error_rolls_back_only_that_movie() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
+
+        // 400: two identical release rows -> PK conflict mid-transaction ->
+        // the whole movie rolls back (no partial row/releases).
+        let mut bad = movie_payload(400, "Bad");
+        let r = ReleaseRow {
+            country: "FR".into(),
+            release_date: "2022-01-10".into(),
+            release_type: 1,
+            certification: "".into(),
+            note: "".into(),
+        };
+        bad.releases = vec![r.clone(), r];
+        assert!(upsert(&s, bad).await.await.unwrap().is_err());
+
+        // 401: a normal upsert after the failure still commits (the writer
+        // actor survived the error).
+        upsert(&s, movie_payload(401, "Good"))
+            .await
+            .await
+            .unwrap()
+            .unwrap();
+
+        let n400: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tmdb_movies WHERE id=400")
+            .fetch_one(&s.pool())
+            .await
+            .unwrap();
+        assert_eq!(n400, 0, "failed upsert rolled back");
+        let rel400: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tmdb_releases WHERE movie_id=400")
+                .fetch_one(&s.pool())
+                .await
+                .unwrap();
+        assert_eq!(rel400, 0, "no partial release rows");
+        let n401: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tmdb_movies WHERE id=401")
+            .fetch_one(&s.pool())
+            .await
+            .unwrap();
+        assert_eq!(n401, 1, "following upsert committed");
         s.close().await.unwrap();
     }
 }

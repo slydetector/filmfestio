@@ -1,4 +1,4 @@
-//! Integration tests for the I3 job planner — the resumability primitive:
+//! Integration tests for the job planner — the resumability primitive:
 //! first run = all seed ids, partial corpus = only unfetched, ordering by
 //! popularity, and `limit`/`dry-run` bounds.
 
