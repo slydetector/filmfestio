@@ -1,0 +1,237 @@
+//! Crawl pool — N concurrent async fetchers that turn the planner's id list
+//! into writer jobs, applying the per-request lifecycle: 200 → upsert; 404 →
+//! no write; 429 → honor `Retry-After` (else backoff); 5xx/network →
+//! backoff; 401/403 → abort the run. Concurrency is bounded by
+//! `buffer_unordered(workers)`; the writer queue is the Store's bounded
+//! channel, so a full queue blocks a worker (backpressure).
+
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::stream::{self, StreamExt};
+use jiff::Timestamp;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::ratelimit::RateLimiter;
+use crate::store::writer::WriteJob;
+use crate::tmdb::{MoviePayload, TmdbClient, TmdbError};
+
+/// Pool tuning.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolConfig {
+    /// Concurrent fetchers.
+    pub workers: usize,
+    /// Retries for 429/5xx/network (giving up after this many retries).
+    pub retries: u32,
+    /// Exponential backoff base: 1x, 2x, 4x, … capped at 16x (prod 1s).
+    pub backoff_base: Duration,
+}
+
+impl PoolConfig {
+    /// Production defaults (overridden by config wiring in orchestration).
+    pub fn production() -> Self {
+        Self {
+            workers: 24,
+            retries: 5,
+            backoff_base: Duration::from_secs(1),
+        }
+    }
+}
+
+/// Shared run-abort signal: a 401/403 sets the flag and records the reason.
+struct Abort {
+    flag: AtomicBool,
+    reason: Mutex<Option<String>>,
+}
+
+/// In-memory progress snapshot, shared via `Arc` across workers and the
+/// UI poll / log ticker. `done == ok + not_found + failed` once settled.
+#[derive(Debug)]
+pub struct CrawlProgress {
+    done: AtomicU64,
+    total: AtomicU64,
+    ok: AtomicU64,
+    not_found: AtomicU64,
+    failed: AtomicU64,
+    started_millis: AtomicI64,
+}
+
+impl CrawlProgress {
+    pub fn new(total: u64) -> Self {
+        Self {
+            done: AtomicU64::new(0),
+            total: AtomicU64::new(total),
+            ok: AtomicU64::new(0),
+            not_found: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            started_millis: AtomicI64::new(Timestamp::now().as_millisecond()),
+        }
+    }
+    pub fn total(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
+    }
+    pub fn done(&self) -> u64 {
+        self.done.load(Ordering::Relaxed)
+    }
+    pub fn ok(&self) -> u64 {
+        self.ok.load(Ordering::Relaxed)
+    }
+    pub fn not_found(&self) -> u64 {
+        self.not_found.load(Ordering::Relaxed)
+    }
+    pub fn failed(&self) -> u64 {
+        self.failed.load(Ordering::Relaxed)
+    }
+    pub fn started_at(&self) -> Timestamp {
+        Timestamp::from_millisecond(self.started_millis.load(Ordering::Relaxed))
+            .expect("valid started timestamp")
+    }
+    fn bump(&self, counter: &AtomicU64) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+    fn bump_done_only(&self) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Run the pool over `ids`. `Ok(())` when every id settles; `Err(reason)` if
+/// the run aborted on a 401/403.
+pub async fn run(
+    ids: Vec<i64>,
+    client: &TmdbClient,
+    limiter: &RateLimiter,
+    writer_tx: &mpsc::Sender<WriteJob>,
+    progress: &CrawlProgress,
+    cfg: &PoolConfig,
+) -> Result<(), String> {
+    let abort = Arc::new(Abort {
+        flag: AtomicBool::new(false),
+        reason: Mutex::new(None),
+    });
+
+    stream::iter(ids)
+        .map({
+            let abort = abort.clone();
+            move |id| {
+                let (client, limiter, writer_tx, progress, cfg) =
+                    (client, limiter, writer_tx, progress, cfg);
+                let abort = abort.clone();
+                async move {
+                    // Already aborted (a concurrent 401/403): skip, don't fetch.
+                    if abort.flag.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    fetch_and_write(id, client, limiter, writer_tx, progress, &abort, cfg).await
+                }
+            }
+        })
+        .buffer_unordered(cfg.workers)
+        .for_each(|_| async {})
+        .await;
+
+    if abort.flag.load(Ordering::Relaxed) {
+        return Err(abort
+            .reason
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or("aborted".into()));
+    }
+    Ok(())
+}
+
+/// One id through the full lifecycle: fetch (with retry/backoff), then either
+/// queue the upsert (200) or record the outcome with no write.
+async fn fetch_and_write(
+    id: i64,
+    client: &TmdbClient,
+    limiter: &RateLimiter,
+    writer_tx: &mpsc::Sender<WriteJob>,
+    progress: &CrawlProgress,
+    abort: &Abort,
+    cfg: &PoolConfig,
+) -> Result<(), TmdbError> {
+    let payload = match fetch_with_retry(id, client, limiter, cfg).await {
+        Ok(p) => p,
+        // 404: no write, no retry — the id stays unfetched.
+        Err(TmdbError::NotFound { .. }) => {
+            progress.bump(&progress.not_found);
+            return Ok(());
+        }
+        // 401/403: bad key — abort the whole run.
+        Err(TmdbError::Auth { status }) => {
+            progress.bump_done_only();
+            abort.flag.store(true, Ordering::Relaxed);
+            *abort.reason.lock().unwrap() = Some(format!("bad TMDB API key (HTTP {status})"));
+            return Err(TmdbError::Auth { status });
+        }
+        // Retries exhausted (429/5xx/network/BadBody): no write, keep going.
+        Err(e) => {
+            progress.bump(&progress.failed);
+            return Err(e);
+        }
+    };
+
+    // 200: queue the upsert. `send` blocks when the bounded writer channel is
+    // full (backpressure); we then await the commit before counting it ok, so
+    // "done" means durably written (a failed write counts as failed).
+    let (reply_tx, reply_rx) = oneshot::channel();
+    writer_tx
+        .send(WriteJob::UpsertMovie {
+            payload: Box::new(payload),
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| TmdbError::Network("writer channel closed".into()))?;
+    match reply_rx.await {
+        Ok(Ok(())) => progress.bump(&progress.ok),
+        _ => progress.bump(&progress.failed),
+    }
+    Ok(())
+}
+
+/// Fetch one movie, pacing via the shared limiter and applying the retry
+/// policy. `NotFound`/`Auth` return immediately (no retry); `RateLimited`
+/// honors `Retry-After` (else backoff); `Server`/`Network`/`BadBody` back off
+/// up to `retries`.
+async fn fetch_with_retry(
+    id: i64,
+    client: &TmdbClient,
+    limiter: &RateLimiter,
+    cfg: &PoolConfig,
+) -> Result<MoviePayload, TmdbError> {
+    let mut attempt = 0u32;
+    loop {
+        limiter.acquire().await;
+        match client.movie(id).await {
+            Ok(p) => return Ok(p),
+            Err(TmdbError::NotFound { .. }) => return Err(TmdbError::NotFound { id }),
+            Err(TmdbError::Auth { status }) => return Err(TmdbError::Auth { status }),
+            Err(e) => {
+                attempt += 1;
+                if attempt > cfg.retries {
+                    return Err(e);
+                }
+                let wait = match &e {
+                    // Server's advised wait (already capped at 60 s by the client).
+                    TmdbError::RateLimited {
+                        retry_after: Some(d),
+                    } => *d,
+                    // No advice (or non-429) → exponential backoff + 25% jitter.
+                    _ => backoff_delay(cfg.backoff_base, attempt)
+                        .mul_f64(1.0 + rand::random::<f64>() * 0.25),
+                };
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+}
+
+/// Deterministic exponential backoff base: `base * 2^(attempt-1)`, capped at
+/// `base * 16`. Jitter is applied by the caller.
+pub fn backoff_delay(base: Duration, attempt: u32) -> Duration {
+    let exp = attempt.saturating_sub(1).min(4);
+    base * 2u32.pow(exp)
+}

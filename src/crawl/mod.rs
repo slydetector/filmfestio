@@ -3,3 +3,4 @@
 //! orchestration wires it into the daemon.
 
 pub mod planner;
+pub mod pool;
