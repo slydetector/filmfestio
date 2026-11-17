@@ -80,6 +80,8 @@ pub struct Resp {
     /// Write only the first half of `body` but keep the full
     /// Content-Length → client sees a truncated stream.
     pub truncate: bool,
+    /// Extra response headers, emitted verbatim (e.g. `Retry-After`).
+    pub headers: Vec<(String, String)>,
 }
 
 pub fn resp(status: u16, body: &[u8]) -> Resp {
@@ -87,6 +89,17 @@ pub fn resp(status: u16, body: &[u8]) -> Resp {
         status,
         body: body.to_vec(),
         truncate: false,
+        headers: vec![],
+    }
+}
+
+#[allow(dead_code)]
+pub fn resp_headers(status: u16, body: &[u8], headers: Vec<(String, String)>) -> Resp {
+    Resp {
+        status,
+        body: body.to_vec(),
+        truncate: false,
+        headers,
     }
 }
 
@@ -96,6 +109,7 @@ pub fn truncated(status: u16, body: &[u8]) -> Resp {
         status,
         body: body.to_vec(),
         truncate: true,
+        headers: vec![],
     }
 }
 
@@ -144,21 +158,25 @@ impl Stub {
                         .next()
                         .unwrap_or("");
                     let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-                    let (status, body, truncate) = {
+                    let (status, body, truncate, headers) = {
                         let mut routes = routes.lock().await;
                         if let Some(q) = routes.get_mut(&path) {
                             if let Some(r) = q.pop_front() {
-                                (r.status, r.body, r.truncate)
+                                (r.status, r.body, r.truncate, r.headers)
                             } else {
-                                (404, b"gone".to_vec(), false)
+                                (404, b"gone".to_vec(), false, vec![])
                             }
                         } else {
-                            (404, b"gone".to_vec(), false)
+                            (404, b"gone".to_vec(), false, vec![])
                         }
                     };
                     let write_len = if truncate { body.len() / 2 } else { body.len() };
+                    let extra: String = headers
+                        .iter()
+                        .map(|(k, v)| format!("{k}: {v}\r\n"))
+                        .collect();
                     let resp = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = io.write_all(resp.as_bytes()).await;
@@ -178,6 +196,8 @@ impl Stub {
     }
 
     /// Mimics the production bucket root (trailing slash + /p/exports).
+    /// Only the seed tests call it, so it is dead in other test binaries.
+    #[allow(dead_code)]
     pub fn base(&self) -> String {
         format!("http://{}/p/exports/", self.addr)
     }

@@ -1,0 +1,382 @@
+//! TMDB API client (M2 I1): one request per movie, a typed parse of the
+//! `detail` + `release_dates` object into a flat write payload, status-based
+//! error classification, and up-front key validation. No crawl logic — that
+//! lives in `src/crawl` (I5).
+//!
+//! Every movie call is `GET /movie/{id}?language=en-US&append_to_response=
+//! release_dates` — one request returns the full detail object *plus*
+//! `release_dates`. Auth is `Authorization: Bearer <key>` on every call; the
+//! key is never persisted.
+
+use std::time::Duration;
+
+use serde::Deserialize;
+use thiserror::Error;
+
+/// Production TMDB v3 API base (09 I1).
+pub const API_BASE: &str = "https://api.themoviedb.org/3";
+
+/// Classification of a TMDB call's outcome (09 I1). The crawl pool (I5) acts
+/// on the variant: `NotFound` → tombstone, `Auth` → abort the run,
+/// `RateLimited` → honor `retry_after` (else backoff), `Server`/`Network` →
+/// backoff, `BadBody` → a `failed` row.
+#[derive(Debug, Error)]
+pub enum TmdbError {
+    /// 404 — the id was in the seed but the movie is gone (race with TMDB
+    /// deletion). Not an error; the pool writes a tombstone, no retry.
+    #[error("movie {id} not found")]
+    NotFound { id: i64 },
+    /// 401/403 — bad (or revoked) API key. Fail fast, abort the run.
+    #[error("bad TMDB API key (HTTP {status})")]
+    Auth { status: u16 },
+    /// 429 — rate limited. `retry_after` is the server's advised wait
+    /// (`Retry-After` header, then the body's `retry_after`), if any.
+    #[error("rate limited")]
+    RateLimited { retry_after: Option<Duration> },
+    /// 5xx — transient server error; retry with backoff.
+    #[error("TMDB server error (HTTP {status})")]
+    Server { status: u16 },
+    /// Connection-level failure (DNS, reset, timeout).
+    #[error("network error: {0}")]
+    Network(String),
+    /// 200, but the body did not parse as a movie object.
+    #[error("bad response body: {0}")]
+    BadBody(String),
+}
+
+/// One `tmdb_releases` row (PK: movie_id, release_date, country, type,
+/// certification, note). `certification`/`note` are `''`-normalized at the
+/// boundary (NOT NULL in the schema); `release_date` is `YYYY-MM-DD`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseRow {
+    pub country: String,
+    pub release_date: String,
+    /// 1 premiere, 2 theatrical, 3 digital, 4 physical, 5 tv.
+    pub release_type: i32,
+    pub certification: String,
+    pub note: String,
+}
+
+/// Denormalized `tmdb_movies` columns produced by a successful fetch. The
+/// writer (I4) adds `present_in_seed`, `fetch_status`, `fetch_attempts`, and
+/// `last_fetched_at`. Nullable columns are `Option`; the NOT-NULL lists are
+/// comma-joined `name` strings (deterministic — as returned).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MovieCols {
+    pub id: i64,
+    pub title: Option<String>,
+    pub original_title: Option<String>,
+    pub original_language: Option<String>,
+    pub movie_status: Option<String>,
+    /// Primary release, `YYYY-MM-DD`.
+    pub release_date: Option<String>,
+    pub runtime: Option<i32>,
+    pub video: bool,
+    pub imdb_id: Option<String>,
+    pub vote_average: Option<f64>,
+    pub vote_count: Option<i32>,
+    pub popularity: Option<f64>,
+    pub overview: Option<String>,
+    pub tagline: Option<String>,
+    pub genres: String,
+    pub production_companies: String,
+    pub production_countries: String,
+    pub spoken_languages: String,
+    pub budget: Option<i64>,
+    pub revenue: Option<i64>,
+    pub homepage: Option<String>,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    /// The full detail object, re-serialized compact (lossless).
+    pub details_json: String,
+}
+
+/// A parsed movie: the flat columns plus its (dedup-at-insert) release rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoviePayload {
+    pub movie: MovieCols,
+    pub releases: Vec<ReleaseRow>,
+}
+
+/// The client. `base` is injectable so tests point it at the stub.
+pub struct TmdbClient {
+    http: reqwest::Client,
+    base: String,
+}
+
+impl TmdbClient {
+    /// Production client (base = [`API_BASE`]).
+    pub fn new(api_key: &str) -> Self {
+        Self::with_base(API_BASE, api_key)
+    }
+
+    /// Client with an explicit base URL (tests point this at a stub).
+    pub fn with_base(base: &str, api_key: &str) -> Self {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {api_key}")
+                .parse()
+                .expect("authorization header"),
+        );
+        let http = reqwest::Client::builder()
+            // 30 s bounds a single stalled request, not the whole crawl.
+            .timeout(Duration::from_secs(30))
+            .default_headers(headers)
+            .build()
+            .expect("client builder");
+        Self {
+            http,
+            base: base.trim_end_matches('/').to_string(),
+        }
+    }
+
+    /// One movie: detail + release_dates in a single call (09 I1).
+    pub async fn movie(&self, id: i64) -> Result<MoviePayload, TmdbError> {
+        let url = format!(
+            "{}/movie/{id}?language=en-US&append_to_response=release_dates",
+            self.base
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| TmdbError::Network(e.to_string()))?;
+        classify(resp, id).await
+    }
+
+    /// Validate the API key with one cheap call (09 I1.4). 200 → Ok;
+    /// 401/403 → [`TmdbError::Auth`].
+    pub async fn validate_key(&self) -> Result<(), TmdbError> {
+        let resp = self
+            .http
+            .get(format!("{}/configuration", self.base))
+            .send()
+            .await
+            .map_err(|e| TmdbError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        match status {
+            s if (200..300).contains(&s) => Ok(()),
+            401 | 403 => Err(TmdbError::Auth { status }),
+            429 => {
+                let retry_after = parse_retry_after(resp).await;
+                Err(TmdbError::RateLimited { retry_after })
+            }
+            s => Err(TmdbError::Server { status: s }),
+        }
+    }
+}
+
+/// Turn a completed response into a parsed payload or a classified error.
+async fn classify(resp: reqwest::Response, id: i64) -> Result<MoviePayload, TmdbError> {
+    let status = resp.status().as_u16();
+    match status {
+        404 => return Err(TmdbError::NotFound { id }),
+        401 | 403 => return Err(TmdbError::Auth { status }),
+        429 => {
+            let retry_after = parse_retry_after(resp).await;
+            return Err(TmdbError::RateLimited { retry_after });
+        }
+        s if (200..300).contains(&s) => {}
+        s => return Err(TmdbError::Server { status: s }),
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| TmdbError::Network(e.to_string()))?;
+    parse_movie(&body)
+}
+
+/// Read the server's advised wait from a 429: the `Retry-After` header
+/// (seconds, or an HTTP-date) then the body's `retry_after` (seconds). Capped
+/// at 60 s so one odd value can't stall a worker for minutes (09 I5).
+async fn parse_retry_after(resp: reqwest::Response) -> Option<Duration> {
+    const CAP: Duration = Duration::from_secs(60);
+    // Seconds header ("Retry-After: 10"). The HTTP-date form is rare; a
+    // non-numeric value falls through to the body check / None.
+    if let Some(h) = resp.headers().get(reqwest::header::RETRY_AFTER)
+        && let Ok(s) = h.to_str()
+        && let Ok(secs) = s.trim().parse::<u64>()
+    {
+        return Some(Duration::from_secs(secs).min(CAP));
+    }
+    // Body form: {"retry_after": 10}.
+    if let Ok(body) = resp.text().await
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
+        && let Some(n) = v.get("retry_after").and_then(|x| x.as_u64())
+    {
+        return Some(Duration::from_secs(n).min(CAP));
+    }
+    None
+}
+
+/// Parse a TMDB movie response body (detail + release_dates) into a flat
+/// write payload. Pure — no HTTP — so it is fixture-testable (09 I1.1/I1.2).
+pub fn parse_movie(body: &str) -> Result<MoviePayload, TmdbError> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| TmdbError::BadBody(e.to_string()))?;
+    // Compact re-serialization of the whole object = the lossless payload.
+    let details_json = value.to_string();
+    let raw: Raw = serde_json::from_value(value).map_err(|e| TmdbError::BadBody(e.to_string()))?;
+
+    let movie = MovieCols {
+        id: raw.id,
+        title: nz(raw.title),
+        original_title: nz(raw.original_title),
+        original_language: nz(raw.original_language),
+        movie_status: nz(raw.status),
+        release_date: nz(raw.release_date),
+        runtime: raw.runtime,
+        video: raw.video.unwrap_or(false),
+        imdb_id: nz(raw.imdb_id),
+        vote_average: raw.vote_average,
+        vote_count: raw.vote_count,
+        popularity: raw.popularity,
+        overview: nz(raw.overview),
+        tagline: nz(raw.tagline),
+        genres: join_names(raw.genres),
+        production_companies: join_names(raw.production_companies),
+        production_countries: join_names(raw.production_countries),
+        spoken_languages: join_names(raw.spoken_languages),
+        budget: raw.budget,
+        revenue: raw.revenue,
+        homepage: nz(raw.homepage),
+        poster_path: nz(raw.poster_path),
+        backdrop_path: nz(raw.backdrop_path),
+        details_json,
+    };
+    let releases = raw
+        .release_dates
+        .map(|rd| {
+            rd.results
+                .into_iter()
+                .flat_map(|c| {
+                    let country = nz(c.iso).unwrap_or_default();
+                    c.release_dates.into_iter().filter_map(move |e| {
+                        let release_type = e.rtype?;
+                        let release_date = e
+                            .release_date
+                            .as_deref()
+                            .map(|s| s.get(0..10).unwrap_or(s))
+                            .filter(|s| !s.is_empty())?
+                            .to_string();
+                        Some(ReleaseRow {
+                            country: country.clone(),
+                            release_date,
+                            release_type,
+                            certification: nz(e.certification).unwrap_or_default(),
+                            note: nz(e.note).unwrap_or_default(),
+                        })
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(MoviePayload { movie, releases })
+}
+
+/// Empty/blank string → `None` (a nullable column gets SQL NULL, not `''`).
+fn nz(s: Option<String>) -> Option<String> {
+    s.filter(|x| !x.trim().is_empty())
+}
+
+/// `[{name}, …]` → `"a,b,c"` (deterministic: as returned); missing → `""`.
+fn join_names(items: Option<Vec<Named>>) -> String {
+    items
+        .map(|v| {
+            v.into_iter()
+                .filter_map(|n| nz(n.name))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default()
+}
+
+// --- Raw TMDB response shapes (deserialize only; unknown fields ignored) ---
+
+#[derive(Deserialize)]
+struct Raw {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    original_title: Option<String>,
+    #[serde(default)]
+    original_language: Option<String>,
+    #[serde(default, rename = "status")]
+    status: Option<String>,
+    #[serde(default)]
+    release_date: Option<String>,
+    #[serde(default)]
+    runtime: Option<i32>,
+    #[serde(default)]
+    video: Option<bool>,
+    #[serde(default)]
+    imdb_id: Option<String>,
+    #[serde(default)]
+    vote_average: Option<f64>,
+    #[serde(default)]
+    vote_count: Option<i32>,
+    #[serde(default)]
+    popularity: Option<f64>,
+    #[serde(default)]
+    overview: Option<String>,
+    #[serde(default)]
+    tagline: Option<String>,
+    #[serde(default)]
+    genres: Option<Vec<Named>>,
+    #[serde(default)]
+    production_companies: Option<Vec<Named>>,
+    #[serde(default)]
+    production_countries: Option<Vec<Named>>,
+    #[serde(default)]
+    spoken_languages: Option<Vec<Named>>,
+    #[serde(default)]
+    budget: Option<i64>,
+    #[serde(default)]
+    revenue: Option<i64>,
+    #[serde(default)]
+    homepage: Option<String>,
+    #[serde(default)]
+    poster_path: Option<String>,
+    #[serde(default)]
+    backdrop_path: Option<String>,
+    #[serde(default)]
+    release_dates: Option<RawReleaseDates>,
+}
+
+#[derive(Deserialize)]
+struct Named {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawReleaseDates {
+    // TMDB uses `results` (not `countries`) for the per-country list.
+    #[serde(default)]
+    results: Vec<RawCountry>,
+}
+
+#[derive(Deserialize)]
+struct RawCountry {
+    #[serde(default, rename = "iso_3166_1")]
+    iso: Option<String>,
+    #[serde(default)]
+    release_dates: Vec<RawEntry>,
+}
+
+#[derive(Deserialize)]
+struct RawEntry {
+    #[serde(default)]
+    release_date: Option<String>,
+    #[serde(default, rename = "type")]
+    rtype: Option<i32>,
+    #[serde(default)]
+    certification: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
