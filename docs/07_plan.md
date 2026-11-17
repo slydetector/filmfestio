@@ -6,7 +6,7 @@ scope, acceptance criteria, and design.
 | # | Milestone | One-liner | Detail |
 | --- | --- | --- | --- |
 | M1 | **Daemon shell + seed ingestion** | `filmfestd` runs, creates the schema, downloads + diffs the dated TMDB seed, exposes status over HTTP — no API key needed | `08_m1_increments.md` |
-| M2 | **Bootstrap crawl** | full 1.28M-movie fetch (details + release_dates) with rate limiting, upsert, resumability, progress | (to be written) |
+| M2 | **Crawl** | full 1.28M-movie fetch (details + release_dates) with rate limiting, upsert, resumability, progress | `09_m2_increments.md` |
 | M3 | **Daily CDC** | built-in scheduler, cursor + per-day windows, deletions, gap repair | (to be written) |
 | M4 | **AIOStreams addon** | manifest, `festivals` + `recent-premieres` catalogs, `meta`, validated against a live AIOStreams instance | (to be written) |
 | M5 | **Hardening & deploy** | Docker image, healthchecks, backup, ops docs | (to be written) |
