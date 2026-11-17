@@ -196,7 +196,18 @@ impl Store {
     /// the pool. The flock is released when `self` drops / the process
     /// exits.
     pub async fn close(&self) -> Result<(), StoreError> {
+        let t0 = std::time::Instant::now();
+
+        // (1) Stop accepting new jobs: drop the writer's main sender so nothing
+        // new is queued. (Crawls are cancelled first, so workers stop sending.)
         self.writer_tx.lock().unwrap().take();
+        tracing::info!(
+            elapsed_ms = t0.elapsed().as_millis(),
+            "shutdown: writer sender closed"
+        );
+
+        // (2) Await the writer task to drain the bounded queue and exit.
+        let t1 = std::time::Instant::now();
         let handle = {
             let mut g = self.writer_join.lock().unwrap();
             g.take()
@@ -204,12 +215,34 @@ impl Store {
         if let Some(handle) = handle {
             handle.await.map_err(|e| StoreError::Open(e.to_string()))?;
         }
+        tracing::info!(
+            elapsed_ms = t1.elapsed().as_millis(),
+            "shutdown: writer drained, task exited"
+        );
+
+        // (3) Checkpoint the WAL into the main DB file.
+        let t2 = std::time::Instant::now();
         sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
             .execute(&self.pool)
             .await
             .map_err(|e| StoreError::Open(e.to_string()))?;
+        tracing::info!(
+            elapsed_ms = t2.elapsed().as_millis(),
+            "shutdown: WAL checkpointed (TRUNCATE)"
+        );
+
+        // (4) Close the pool.
+        let t3 = std::time::Instant::now();
         self.pool.close().await;
-        tracing::info!("store closed (WAL checkpointed)");
+        tracing::info!(
+            elapsed_ms = t3.elapsed().as_millis(),
+            "shutdown: pool closed"
+        );
+
+        tracing::info!(
+            elapsed_ms = t0.elapsed().as_millis(),
+            "shutdown: complete (clean)"
+        );
         Ok(())
     }
 }

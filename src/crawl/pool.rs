@@ -12,6 +12,7 @@ use std::time::Duration;
 use futures_util::stream::{self, StreamExt};
 use jiff::Timestamp;
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::ratelimit::RateLimiter;
 use crate::store::writer::WriteJob;
@@ -115,6 +116,7 @@ pub async fn run(
     writer_tx: &mpsc::Sender<WriteJob>,
     progress: &CrawlProgress,
     cfg: &PoolConfig,
+    token: &CancellationToken,
 ) -> Result<(), String> {
     let abort = Arc::new(Abort {
         flag: AtomicBool::new(false),
@@ -125,10 +127,14 @@ pub async fn run(
         .map({
             let abort = abort.clone();
             move |id| {
-                let (client, limiter, writer_tx, progress, cfg) =
-                    (client, limiter, writer_tx, progress, cfg);
+                let (client, limiter, writer_tx, progress, cfg, token) =
+                    (client, limiter, writer_tx, progress, cfg, token);
                 let abort = abort.clone();
                 async move {
+                    // Cancelled (shutdown): skip, don't fetch.
+                    if token.is_cancelled() {
+                        return Ok(());
+                    }
                     // Already aborted (a concurrent 401/403): skip, don't fetch.
                     if abort.flag.load(Ordering::Relaxed) {
                         return Ok(());
@@ -165,8 +171,9 @@ pub fn progress_line(p: &CrawlProgress) -> String {
     } else {
         0.0
     };
+    let eta_h = crate::util::humanize_secs(eta);
     format!(
-        "crawl in progress: {done}/{total} ({pct}%) rate={rate:.1}/s eta={eta:.1}s ok={} not_found={} failed={} rate_limited={}",
+        "crawl in progress: {done}/{total} ({pct}%) rate={rate:.1}/s eta={eta_h} ok={} not_found={} failed={} rate_limited={}",
         p.ok(),
         p.not_found(),
         p.failed(),

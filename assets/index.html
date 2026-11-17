@@ -23,6 +23,7 @@
   }
   .badge.steady { background: var(--ok); color: #04120a; }
   .badge.seeding { background: var(--warn); color: #1a1204; animation: pulse 1.2s infinite; }
+  .badge.crawl { background: var(--accent); color: #fff; animation: pulse 1.2s infinite; }
   .badge.paused { background: var(--off); color: #0f1115; }
   @keyframes pulse { 50% { opacity: 0.55; } }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
@@ -38,7 +39,7 @@
   }
   button:hover { filter: brightness(1.1); }
   button:disabled { background: var(--off); cursor: default; }
-  input[type=date] {
+  input[type=date], input[type=number] {
     background: #0b0d11; color: var(--text); border: 1px solid var(--border);
     border-radius: 6px; padding: 6px 8px; font-size: 13px;
   }
@@ -66,6 +67,8 @@
   <div class="actions">
     <button id="seed">Force seed</button>
     <input type="date" id="seedDate" title="Optional: specific seed date (YYYY-MM-DD)">
+    <button id="crawl">Start crawl</button>
+    <input type="number" id="crawlLimit" min="1" title="Optional: max items to crawl (empty = all)">
     <button id="pause">Pause</button>
     <button id="resume">Resume</button>
     <span id="msg"></span>
@@ -76,6 +79,10 @@
   <div class="panel">
     <h2>Seed</h2>
     <div id="seed-block"></div>
+  </div>
+  <div class="panel">
+    <h2>Crawl</h2>
+    <div id="crawl-block"></div>
   </div>
   <div class="panel">
     <h2>Corpus</h2>
@@ -118,6 +125,16 @@ function bytes(n) {
   return n.toFixed(i ? 1 : 0) + " " + u[i];
 }
 
+function humanize(secs) {
+  const t = Math.max(0, Math.floor(secs));
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60;
+  const p = [];
+  if (h) p.push(h + "h");
+  if (m) p.push(m + "m");
+  if (s || p.length === 0) p.push(s + "s");
+  return p.join("");
+}
+
 async function action(name, body) {
   try {
     const r = await fetch("/api/actions/" + name, {
@@ -156,6 +173,17 @@ async function pollStatus() {
       $("seed-block").innerHTML += kv([["progress", `${s.progress.done}/${s.progress.total} ${s.progress.phase}`]]);
     }
 
+    const cr = s.crawl;
+    $("crawl-block").innerHTML = cr
+      ? kv([
+          ["progress", `${cr.done}/${cr.total}`],
+          ["rate", cr.rate.toFixed(1) + "/s"],
+          ["eta", humanize(cr.eta)],
+          ["ok", cr.ok], ["not found", cr.not_found],
+          ["failed", cr.failures], ["429 retries", cr.rate_limited],
+        ])
+      : kv([["status", "idle"]]);
+
     const c = s.corpus || {};
     $("corpus-block").innerHTML = kv([
       ["movies ok", c.movies_ok], ["not found", c.movies_not_found],
@@ -190,6 +218,10 @@ async function pollLog() {
 }
 
 $("seed").onclick = () => action("force-seed", { date: $("seedDate").value || null });
+$("crawl").onclick = () => {
+  const lim = $("crawlLimit").value;
+  action("start-crawl", lim ? { limit: Number(lim) } : {});
+};
 $("pause").onclick = () => action("pause");
 $("resume").onclick = () => action("resume");
 

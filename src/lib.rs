@@ -10,4 +10,5 @@ pub mod shutdown;
 pub mod state;
 pub mod store;
 pub mod tmdb;
+pub mod util;
 pub mod web;

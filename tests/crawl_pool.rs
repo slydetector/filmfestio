@@ -14,6 +14,7 @@ use filmfest::crawl::pool::{self, CrawlProgress, PoolConfig};
 use filmfest::ratelimit::RateLimiter;
 use filmfest::store::Store;
 use filmfest::tmdb::TmdbClient;
+use tokio_util::sync::CancellationToken;
 
 /// Minotaur response (94 type-1 rows) — the 200 fixture. Its body id is 848700,
 /// so the writer (which persists the body's id) lands a row for that id.
@@ -69,7 +70,17 @@ async fn run(
     let client = TmdbClient::with_base(&base, "k");
     let limiter = RateLimiter::new(10_000, 10_000); // never paces a small test
     let progress = Arc::new(CrawlProgress::new(ids.len() as u64));
-    let res = pool::run(ids, &client, &limiter, &s.writer_tx(), &progress, cfg).await;
+    let token = CancellationToken::new(); // not cancelled in the shared helper
+    let res = pool::run(
+        ids,
+        &client,
+        &limiter,
+        &s.writer_tx(),
+        &progress,
+        cfg,
+        &token,
+    )
+    .await;
     (res, progress)
 }
 
@@ -272,6 +283,53 @@ async fn backpressure_bounded_queue_no_loss() {
         .unwrap();
     assert_eq!(n, 200, "no upserts lost under backpressure");
     assert_eq!(progress.ok(), 200);
+    s.close().await.unwrap();
+}
+
+/// A pre-cancelled token makes the pool skip every id (no fetch) and return
+/// promptly — the shutdown path (cancel → drain → close) relies on this.
+#[tokio::test]
+async fn cancelled_token_skips_all_and_returns_promptly() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store_in(dir.path()).await;
+    let stub = Stub::spawn().await;
+    for id in 1..=50i64 {
+        let body = small_body(id);
+        stub.set(&path_for(id), vec![resp(200, body.as_bytes())])
+            .await;
+    }
+
+    let token = CancellationToken::new();
+    token.cancel(); // cancelled before the run starts
+    let base = format!("http://{}", stub.addr);
+    let client = TmdbClient::with_base(&base, "k");
+    let limiter = RateLimiter::new(10_000, 10_000);
+    let progress = Arc::new(CrawlProgress::new(50));
+
+    let start = Instant::now();
+    let res = pool::run(
+        (1..=50).collect(),
+        &client,
+        &limiter,
+        &s.writer_tx(),
+        &progress,
+        &cfg_test(),
+        &token,
+    )
+    .await;
+    let elapsed = start.elapsed();
+    res.unwrap();
+
+    assert_eq!(progress.done(), 0, "no id fetched when cancelled");
+    assert_eq!(
+        movie_count(&s, MOVIE_ID).await,
+        0,
+        "nothing written when cancelled"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "returned promptly: {elapsed:?}"
+    );
     s.close().await.unwrap();
 }
 

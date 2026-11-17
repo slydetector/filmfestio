@@ -339,20 +339,8 @@ pub(crate) async fn start_crawl(
         )
     })?;
 
-    let daemon = s.daemon.clone();
     let limit = body.limit;
-    tokio::spawn(async move {
-        match daemon.run_crawl(limit).await {
-            Ok(r) => tracing::info!(
-                ids = r.ids,
-                upserts = r.upserts,
-                not_found = r.not_found,
-                failures = r.failures,
-                "start-crawl complete"
-            ),
-            Err(e) => tracing::error!(%e, "start-crawl failed"),
-        }
-    });
+    s.daemon.clone().spawn_crawl(limit, "start-crawl");
 
     let mut r = JsonResponse(json!({ "state": "crawl", "limit": limit })).into_response();
     *r.status_mut() = StatusCode::ACCEPTED;

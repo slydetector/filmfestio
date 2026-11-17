@@ -84,6 +84,13 @@ async fn main() {
             }
         }
         _ = shutdown::wait_for_signal() => {
+            // Cancel the in-flight crawl, then join it so its post-pool work
+            // (record the run row + persist the mode) finishes while the pool is
+            // still open; only then close the store within the budget.
+            state.daemon.cancel_crawl();
+            if let Some(h) = state.daemon.take_crawl_task() {
+                let _ = h.await;
+            }
             let clean = shutdown::close_within(state.daemon.store()).await;
             std::process::exit(if clean { 0 } else { 130 });
         }

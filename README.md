@@ -18,22 +18,24 @@ Env vars: `TMDB_API_KEY` (required), `FILMFEST_PORT` (7000), `FILMFEST_HOST`
 [--port N] [--host H]`. Logging level via `RUST_LOG`
 (default `filmfest=debug`).
 
-## HTTP surface (M1)
+## HTTP surface
 
 | Route | Purpose |
 | --- | --- |
 | `GET /` | Embedded dashboard (zero external assets) |
 | `GET /manifest.json` | AIOStreams addon manifest |
 | `GET /healthz` | `{ state, db }` — 503 when the DB probe fails |
-| `GET /api/status` | state, daemon start, seed, corpus counters, last 10 runs, progress |
+| `GET /api/status` | state, daemon start, seed, corpus counters, last 10 runs, seed progress, **live crawl block** |
 | `GET /api/runs?limit=N` | `tmdb_runs` rows (newest first) |
 | `GET /api/log?lines=N` | log ring tail (what the terminal shows) |
 | `POST /api/actions/force-seed` | body `{ "date": "YYYY-MM-DD"? }` → 202; 400 bad date; 409 while seeding/paused |
+| `POST /api/actions/start-crawl` | body `{ "limit": N? }` → 202; 409 while crawling/paused; `limit` caps items (overrides the env cap) |
 | `POST /api/actions/pause` / `resume` | mode transition → 200 new state |
 
 State machine: `steady` → (auto-seed on first startup / force-seed) →
-`seeding` → `steady`; `pause`/`resume` gate new seed runs (single-flight:
-one ingest at a time).
+`seeding` → `steady`; on an empty corpus the daemon then auto-crawls
+(`steady` → `crawl` → `steady`). `pause`/`resume` gate new seed/crawl runs;
+seeding and crawling are each single-flight (409 on a concurrent start).
 
 ## Verifying M1 — exact command per criterion
 
@@ -57,3 +59,28 @@ Criteria M1.1–M1.16 are defined in `docs/08_m1_increments.md`.
 | M1.14 | `rg -n '\.unwrap\(\)|\.expect\(' src/` → only `Mutex::lock().unwrap()` (poison = bug) and the `writer_tx()` closed-store `expect`, both established in I2 |
 | M1.15 | `cargo test` (unit + integration, stubbed HTTP, no network) |
 | M1.16 | This section |
+
+## Verifying M2 — exact command per criterion
+
+Criteria M2.1–M2.14 are defined in `docs/09_m2_increments.md`. Crawl config
+is env-driven: `FILMFEST_TMDB_RPS_LIMIT` (38), `_WORKERS` (24), `_RETRIES`
+(5), `_PROGRESS_INTERVAL_SECS` (10; `0`=off), `_CRAWL_LIMIT` (unset=all). A
+small live run: `FILMFEST_MAX_SEED_RECORDS=100 FILMFEST_TMDB_CRAWL_LIMIT=100
+make run` (fresh data dir auto-seeds then auto-crawls).
+
+| # | Command / check |
+| --- | --- |
+| M2.1 | `make check && cargo build --release` |
+| M2.2 | `cargo test --test tmdb` (validate_key 200/401) + `cargo test --test web_api start_crawl_bad_key` (bad key → `status:'failed'` run row, no crawl, rollups unchanged) |
+| M2.3 | `cargo test --test tmdb` (Minotaur 848700 fixture → flat columns + all `type=1` release rows; `NULL` note → `''`) |
+| M2.4 | `cargo test --test crawl_pool` (429 `Retry-After` + no-header backoff) + live: a 10 000-id run at `RPS_LIMIT=38` logs steady `rate≈38/s` (±10%) |
+| M2.5 | `cargo test --test planner` (first run = all ids; re-seed = unfetched only; popularity-desc; `limit`; `dry_run` count) |
+| M2.6 | `cargo test --test writer` (new insert; existing update w/ `updated_at`/`updated_by`; `tmdb_releases` replace; 404/fail → no row) |
+| M2.7 | `cargo test --test crawl_pool` (200→upsert; 404→no retry; 5xx→retry; 401→abort; exhausted→failed, continues; bounded-queue backpressure) |
+| M2.8 | `cargo test --test web_api start_crawl_records_run_row` + live: `/api/runs` shows `kind:'crawl'` with ids/upserts/not_found/failures; `/api/status` `corpus.movies_ok` updated |
+| M2.9 | Fresh `FILMFEST_DATA_DIR` → startup log `auto-seed` → `corpus empty — auto-crawl`; mid-run `curl localhost:7000/api/status` → `state:'crawl'` + `crawl {done,total,rate,eta,...}`; dashboard **Crawl** panel live |
+| M2.10 | Mid-crawl `kill -TERM <pid>`, restart → planner re-derives only unfetched ids (no re-fetch); `corpus.unfetched` keeps shrinking across restarts until 0 |
+| M2.11 | `cargo test --test web_api` (status shape) + live `curl …/api/status` during a crawl (state + progress) |
+| M2.12 | No full-corpus buffer: the pool streams `ids` via `buffer_unordered(workers)` + one bounded writer queue (64) + `workers` in-flight responses; a 10 000-id run stays flat in RSS (`/proc/<pid>/status` VmRSS) |
+| M2.13 | `cargo test --test crawl_pool progress_line_format` + live: a short-interval run logs `crawl in progress: done/total (pct) rate/s eta/s ok=… not_found=… failed=… rate_limited=…` each tick + a final `crawl complete … duration="…"` |
+| M2.14 | This section — every row re-verified end-to-end against live TMDB (10 000-record crawls at 38/100/200/500 rps: 100% ok, 0 not_found, 0 failed) |

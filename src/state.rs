@@ -12,6 +12,8 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use serde::Serialize;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::crawl::pool::CrawlProgress;
 use crate::crawl::{planner, pool};
@@ -82,24 +84,6 @@ pub enum CrawlRunError {
     Run(String),
 }
 
-/// Humanize a millisecond duration for log lines: `30s`, `23m 45s`, `3h 4m 21s`.
-/// Second granularity; omits zero units (but keeps `0s` for a sub-second run).
-fn humanize_ms(ms: i64) -> String {
-    let total = (ms / 1000).max(0);
-    let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
-    let mut parts: Vec<String> = Vec::new();
-    if h > 0 {
-        parts.push(format!("{h}h"));
-    }
-    if m > 0 {
-        parts.push(format!("{m}m"));
-    }
-    if s > 0 || parts.is_empty() {
-        parts.push(format!("{s}s"));
-    }
-    parts.join(" ")
-}
-
 /// A completed mode transition, broadcast to subscribers.
 #[derive(Debug, Clone, Serialize)]
 pub struct ModeEvent {
@@ -130,6 +114,14 @@ pub struct Daemon {
     /// The in-flight crawl's progress, or `None` when not crawling. Read by the
     /// UI poll (`/api/status`).
     current_progress: Arc<RwLock<Option<Arc<CrawlProgress>>>>,
+    /// Cancels the in-flight crawl on shutdown, so the writer can drain and the
+    /// store can close cleanly within the budget (a running crawl would else
+    /// keep the writer channel open until it finishes).
+    cancel: CancellationToken,
+    /// The in-flight crawl task (auto- or start-crawl), if any. Shutdown cancels
+    /// and joins this before closing the store, so the run's post-pool work
+    /// (record the run row and persist the mode) completes while the pool is open.
+    crawl_task: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl Daemon {
@@ -149,11 +141,49 @@ impl Daemon {
             limiter: Arc::new(RateLimiter::new(crawl.rps, crawl.workers)),
             crawl,
             current_progress: Arc::new(RwLock::new(None)),
+            cancel: CancellationToken::new(),
+            crawl_task: Arc::new(Mutex::new(None)),
         })
     }
 
     pub fn store(&self) -> &Arc<Store> {
         &self.store
+    }
+
+    /// Cancel the in-flight crawl (called on shutdown). The pool stops pulling
+    /// new ids; in-flight fetches finish, then the writer drains the bounded
+    /// queue and the store closes cleanly.
+    pub fn cancel_crawl(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Launch a crawl as a tracked background task. The handle is stored in
+    /// `crawl_task` so shutdown can cancel + join it before closing the store.
+    /// `label` names the completion log. Fire-and-forget.
+    pub fn spawn_crawl(self: Arc<Self>, limit: Option<u64>, label: &'static str) {
+        let label = label.to_string();
+        let daemon = self.clone();
+        let child = tokio::spawn(async move {
+            let res = daemon.run_crawl(limit).await;
+            match &res {
+                Ok(r) => tracing::info!(
+                    ids = r.ids,
+                    upserts = r.upserts,
+                    not_found = r.not_found,
+                    failures = r.failures,
+                    "{label} complete"
+                ),
+                Err(e) => tracing::error!(%e, "{label} failed"),
+            }
+            *daemon.crawl_task.lock().unwrap() = None; // clear on completion
+        });
+        *self.crawl_task.lock().unwrap() = Some(child);
+    }
+
+    /// Take the in-flight crawl handle out (so shutdown can join it before
+    /// closing the store). `None` when not crawling.
+    pub fn take_crawl_task(&self) -> Option<JoinHandle<()>> {
+        self.crawl_task.lock().unwrap().take()
     }
 
     pub fn mode(&self) -> Mode {
@@ -265,6 +295,7 @@ impl Daemon {
                 retries: self.crawl.retries,
                 backoff_base: Duration::from_secs(1),
             },
+            &self.cancel,
         )
         .await;
 
@@ -287,7 +318,7 @@ impl Daemon {
             not_found = progress.not_found(),
             failed = progress.failed(),
             rate_limited = progress.rate_limited(),
-            duration = humanize_ms(report.duration_ms),
+            duration = crate::util::humanize_secs(report.duration_ms as f64 / 1000.0),
             "crawl complete"
         );
         ticker.abort();
@@ -463,16 +494,7 @@ impl Daemon {
         if movies == 0 {
             tracing::info!("corpus empty — auto-crawl starting");
             if self.begin_crawl().await.is_ok() {
-                match self.run_crawl(None).await {
-                    Ok(r) => tracing::info!(
-                        ids = r.ids,
-                        upserts = r.upserts,
-                        not_found = r.not_found,
-                        failures = r.failures,
-                        "auto-crawl complete"
-                    ),
-                    Err(e) => tracing::error!(%e, "auto-crawl failed"),
-                }
+                self.spawn_crawl(None, "auto-crawl");
             }
         } else {
             tracing::info!(movies, "corpus present — no auto-crawl");
@@ -509,16 +531,16 @@ impl Daemon {
 
 #[cfg(test)]
 mod tests {
-    use super::humanize_ms;
+    use crate::util::humanize_secs;
 
     #[test]
-    fn humanize_ms_formats() {
-        assert_eq!(humanize_ms(0), "0s");
-        assert_eq!(humanize_ms(30_000), "30s");
-        assert_eq!(humanize_ms(1_485_000), "24m 45s");
-        assert_eq!(humanize_ms(600_000), "10m");
-        assert_eq!(humanize_ms(11_061_000), "3h 4m 21s");
-        assert_eq!(humanize_ms(3_600_000), "1h");
-        assert_eq!(humanize_ms(3_661_000), "1h 1m 1s");
+    fn humanize_secs_formats() {
+        assert_eq!(humanize_secs(0.0), "0s");
+        assert_eq!(humanize_secs(30.0), "30s");
+        assert_eq!(humanize_secs(1485.0), "24m45s");
+        assert_eq!(humanize_secs(600.0), "10m");
+        assert_eq!(humanize_secs(11061.0), "3h4m21s");
+        assert_eq!(humanize_secs(3600.0), "1h");
+        assert_eq!(humanize_secs(3661.0), "1h1m1s");
     }
 }
