@@ -1,14 +1,17 @@
 # M2 Increments — Crawl
 
-M2 is split into six reviewable increments. Each is independently
+M2 is split into seven reviewable increments. Each is independently
 buildable and testable, ends in a shippable state, and lists its own
 acceptance criteria (ACs). Increment ACs cite the milestone criteria
-(M2.1–M2.14, below) by number — the detail lives only here, not in
+(M2.1–M2.16, below) by number — the detail lives only here, not in
 `07_plan.md` (see the duplication rule there).
 
 Shared: crate `filmfest` (lib + thin `main`), edition `2024`, deps from the
 daemon doc §8 (`reqwest`, `sqlx`, `jiff`, `serde`, `thiserror`, `tracing`,
-`tokio` + `tokio-util`) plus `governor` (I2 — the shared rate limiter).
+`tokio` + `tokio-util`) plus `governor` (I2 — the shared rate limiter),
+`redis` (I7 — the async client for the Valkey response-cache sidecar), and
+`flate2` promoted to a normal dep (I7 — zlib-compressed cache values; it is
+already a dev-dep).
 **A `TMDB_API_KEY` is required and validated in
 M2** (M1 ran without one; validation starts here, M2.2).
 
@@ -26,11 +29,11 @@ SQLite with per-movie durability, records each run, and reports progress —
 a one-off ~8 h crawl that is resumable from the DB and, on first
 startup (empty DB), runs automatically after the M1 seed.
 
-**Scope = the union of I1–I6.** Module map: `tmdb` (I1), `ratelimit` (I2),
+**Scope = the union of I1–I7.** Module map: `tmdb` (I1), `ratelimit` (I2),
 `crawl/planner` (I3), writer `UpsertMovie` (I4), `crawl/pool` (I5),
-`crawl` orchestration + `state`/`config`/`web` wiring (I6). Behavior
-details live only in the increment designs — this section is a map, not a
-spec.
+`crawl` orchestration + `state`/`config`/`web` wiring (I6), `cache` (I7 —
+the Valkey response cache). Behavior details live only in the increment
+designs — this section is a map, not a spec.
 
 **Streaming model (the M2 analog of M1's).** M1 streamed one HTTP body
 (seed file) with no disk and no full buffer. M2 streams a *sequence of
@@ -114,6 +117,14 @@ ACs, which cite these by number.
 - M2.14 Full M2 pass: with the daemon running, every M2 criterion in
   `07_plan.md` is re-verified end-to-end (the README lists the exact command
   per criterion).
+- M2.15 A crawl runs against a persistent TMDB response cache (an out-of-
+  band Valkey sidecar), selectable per run: `off` (default, no cache),
+  `auto` (write-through — serve cached, fetch + store on miss), `only`
+  (read-only — serve cached, skip on miss). The cache is external to
+  `filmfest.db` and to the process (the M2.12 streaming invariant is
+  unchanged).
+- M2.16 A fully-warm cache yields a full crawl with **zero** TMDB API calls
+  at local, unpaced speed — the offline/lightning testing use case.
 
 ---
 
@@ -422,6 +433,131 @@ complete.
   ticker. *(M2.13)*
 - I6.8 Full M2 pass: every M2 criterion in `07_plan.md` re-verified
   end-to-end (README lists the exact command per criterion). *(M2.14)*
+
+---
+
+## I7 — TMDB response cache (Valkey sidecar)
+
+**Purpose:** a persistent, O(1) cache of raw TMDB movie-detail responses, held
+in an **out-of-band Valkey** (Linux-Foundation Redis fork) sidecar, that a
+crawl can use **on/off per run**. Two goals: (1) a fully-warm corpus re-crawls
+with **zero TMDB API calls** (deterministic, offline, no key/quota) for
+  testing; (2) a warm crawl runs at **local, unpaced speed** (minutes, not
+~9 h). The cache is external to `filmfest.db` and to the process — it does not
+change the M2.12 streaming invariant (the daemon's peak memory is unchanged;
+the corpus lives in Valkey).
+
+**Files:** `src/cache/mod.rs` (the `MovieCache` trait + `CacheMode`),
+`src/cache/valkey.rs` (the Valkey impl), `src/tmdb.rs` (a `TmdbSource` trait +
+`TmdbClient::movie_body`), `src/crawl/pool.rs` (generic over `TmdbSource`),
+`src/state.rs` (build the source from mode + limiter), `src/config.rs`
+(`FILMFEST_TMDB_CACHE`, `FILMFEST_TMDB_CACHE_URL`), `src/web/api.rs` (per-run
+`cache` on `start-crawl`), `Makefile` (Valkey sidecar targets), tests in
+`tests/tmdb_cache.rs` (reuses the Minotaur fixture + the shared `Stub`).
+
+**Design**
+
+- *Backend* — **Valkey**, run as a `docker run` sidecar, managed by make
+  targets (below). O(1) string `GET`/`SET` keyed by `movie_id`. Persistence:
+  AOF (`appendfsync everysec`) + RDB snapshots (`save`),
+  `maxmemory-policy noeviction` (the corpus must stay **complete** for offline
+  crawls — never evict). Chosen over file-per-movie (no ~1.27 M inodes; one
+  compact, compressible store) and over SQLite (a purpose-built O(1) cache,
+  out-of-band, no schema in the main DB).
+- *What is cached* — the **raw 200 response body** (the JSON string), keyed by
+  `movie_id`. A hit re-runs the existing pure `parse_movie(&body)` → an
+  identical `MoviePayload` (lossless, decoupled from the struct —
+  `MoviePayload` is not `Serialize`). Only **200s** are cached;
+  `429`/`5xx`/`Network` are never cached (transient). **404s are not cached**
+  in v1 (a miss in `only` mode is a `not_cached` skip). Values are
+  **zlib-compressed** before `SET` (Valkey stores opaque bytes) → ~3–4×
+  smaller RAM + RDB (directly fixes the “uncompressed / huge” objection to
+  file-per-movie).
+- *Interface* — `MovieCache` trait: `async get(&self, id) ->
+  Result<Option<Vec<u8>>, CacheError>` (the compressed body), `async put(&self,
+  id, body: Vec<u8>)`, `async exists(&self, id) -> Result<bool, CacheError>`.
+  Backend-swappable (Valkey now; file/`redb` later). `CacheError` is a
+  `thiserror` type.
+- *Source abstraction* — new `TmdbSource { async movie(id) ->
+  Result<MoviePayload, TmdbError>; async validate_key() ->
+  Result<(), TmdbError> }`. `TmdbClient` impls it (behavior unchanged). Add
+  `TmdbClient::movie_body(id) -> Result<String, TmdbError>` (the HTTP call +
+  the raw 200 body, same status classification); `movie()` =
+  `parse_movie(&movie_body(id)?)`. The pool's `client: &TmdbClient` →
+  `&impl TmdbSource` (or `&dyn`). The shared `Arc<RateLimiter>` moves into the
+  real `TmdbClient` (it paces its own `movie_body`); the pool's
+  `fetch_with_retry` **drops its `acquire()`** and just calls
+  `client.movie(id)` (the same `TmdbError` variants still drive the existing
+  retry/backoff/abort logic).
+- *Decorator* — `CachingSource { inner: Arc<TmdbClient>, cache:
+  Arc<dyn MovieCache>, mode: CacheMode }` impls `TmdbSource`:
+  - **hit** → `parse_movie(&decompress(cache.get(id)?))` — no API call.
+  - **miss + `auto`** → `inner.movie_body(id)` → `cache.put(id,
+    compress(body))` → `parse_movie(&body)`. (Populates the cache; a
+    `NotFound` is returned as-is.)
+  - **miss + `only`** → `Err(TmdbError::NotCached { id })` — a new variant the
+    pool treats like `NotFound`: no write, no retry, counted `not_cached`.
+- *Modes* — `FILMFEST_TMDB_CACHE` = `off` (default) | `auto` | `only`. Per-run
+  override: `start-crawl { "cache": "…" }` takes precedence when present
+  (mirrors the existing per-run `limit`). The auto-crawl (first startup) uses
+  the env default.
+- *Rate limiter* — “rate-limit the origin, not the cache.” The limiter lives
+  in the real `TmdbClient` and fires **only on an actual HTTP fetch**
+  (`movie_body`). **Cache hits never acquire a token** → unlimited (bounded
+  only by `workers` concurrency) in **both `auto` and `only`**. In `auto` a
+  **miss** goes through the real client → paced (38 rps). In `only` there are
+  **no API calls** → nothing is paced (all reads are hits; a miss is
+  `NotCached`). In `off` every fetch goes through the real client → paced
+  (behavior unchanged; only the location of `acquire()` moves pool→client).
+- *Progress / run recording* — a `not_cached` counter (distinct from
+  `not_found`) in `CrawlProgress`, surfaced in the log line, `/api/status`,
+  and the run `detail`. In `only` mode a miss → `not_cached` (no write, no
+  retry, no API call).
+- *Startup dependency* — in `auto`/`only` mode the daemon does a bounded
+  wait-for-Valkey (`PING` retry, ~10 s) before an auto-crawl; if unreachable
+  it logs `cache unreachable at <url>` and does **not** start the auto-crawl
+  (no crash, no hang). The `run` make target can bring Valkey up first (or the
+  operator runs `make cache-up`).
+
+**Valkey sidecar (make targets)**
+
+- `cache-up` — `docker run -d --name filmfest-valkey -v filmfest-tmdb-cache:/data -p 6379:6379 valkey/valkey:8 valkey-server --appendonly yes --appendfsync everysec --save "900 1" --maxmemory-policy noeviction`
+- `cache-down` — `docker rm -f filmfest-valkey`
+- `cache-status` — container state + `redis-cli -h 127.0.0.1 -p 6379 ping` +
+  `DBSIZE`
+- `cache-wipe` — `redis-cli -h 127.0.0.1 -p 6379 flushdb` (empties keys; the
+  `filmfest-tmdb-cache` volume + AOF/RDB persist)
+- `cache` — alias for `cache-status`
+- The daemon reads `FILMFEST_TMDB_CACHE_URL` (default `redis://127.0.0.1:6379/0`).
+  The `filmfest-tmdb-cache` docker volume is data (treated like
+  `filmfest-data/` — not in git).
+
+**Acceptance criteria**
+
+- I7.1 Valkey round-trip: `put(id, body)` then `get(id)` returns the stored
+  (compressed) bytes; `get` of an absent id → `None`; decompressing the stored
+  Minotaur body and running `parse_movie` yields the same `MoviePayload` a
+  fresh fetch produces. *(M2.15)*
+- I7.2 `auto`: a miss fetches from the stub, stores the body, and returns the
+  payload; a second `get` of the same id is served from Valkey with **zero**
+  stub hits (asserted by counting stub requests). *(M2.15)*
+- I7.3 `only`: a miss returns `NotCached` (no stub hit, no write, counted
+  `not_cached`); a hit is served from Valkey. *(M2.15)*
+- I7.4 Offline full crawl: a fully-warm cache + `only` mode ⇒ a crawl of N ids
+  makes **0** TMDB stub hits, `upserts == N`, and is measured unpaced (no
+  rate-limit delay). *(M2.16)*
+- I7.5 Compression: a stored value's raw bytes differ from the (larger) body;
+  decompress + `parse_movie` succeeds; the aggregate cached bytes for a sample
+  set < the sum of the raw bodies. *(M2.15)*
+- I7.6 Per-run toggle: `start-crawl { cache: "only" }` uses the cache;
+  `{ cache: "off" }` ignores it; absent field → the `FILMFEST_TMDB_CACHE`
+  default. *(M2.15)*
+- I7.7 Make targets: `cache-up` → `redis-cli ping` == PONG; `cache-down` →
+  container gone; `cache-status` reports; `cache-wipe` empties `DBSIZE`; then
+  an `only` crawl against the warm volume is zero-API. *(M2.15, M2.16)*
+- I7.8 Cache down: with Valkey stopped and mode `only`/`auto`, the daemon logs
+  a clear “cache unreachable” and the auto-crawl does not start (bounded
+  wait, no crash/hang). *(M2.15)*
 
 ---
 
