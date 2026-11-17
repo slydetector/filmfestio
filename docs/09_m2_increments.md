@@ -119,8 +119,10 @@ ACs, which cite these by number.
   per criterion).
 - M2.15 A crawl runs against a persistent TMDB response cache (an out-of-
   band Valkey sidecar), selectable per run: `off` (default, no cache),
-  `auto` (write-through — serve cached, fetch + store on miss), `only`
-  (read-only — serve cached, skip on miss). The cache is external to
+  `readwrite` (writethrough — serve cached, fetch + store on miss),
+  `readonly` (serve cached, fetch on miss but do **not** store),
+  `airgapped` (fully offline — serve cached, skip on miss). The cache is
+  external to
   `filmfest.db` and to the process (the M2.12 streaming invariant is
   unchanged).
 - M2.16 A fully-warm cache yields a full crawl with **zero** TMDB API calls
@@ -469,13 +471,13 @@ the corpus lives in Valkey).
   identical `MoviePayload` (lossless, decoupled from the struct —
   `MoviePayload` is not `Serialize`). Only **200s** are cached;
   `429`/`5xx`/`Network` are never cached (transient). **404s are not cached**
-  in v1 (a miss in `only` mode is a `not_cached` skip). Values are
+  in v1 (a miss in `airgapped` mode is a `not_cached` skip). Values are
   **zlib-compressed** before `SET` (Valkey stores opaque bytes) → ~3–4×
   smaller RAM + RDB (directly fixes the “uncompressed / huge” objection to
   file-per-movie).
 - *Interface* — `MovieCache` trait: `async get(&self, id) ->
   Result<Option<Vec<u8>>, CacheError>` (the compressed body), `async put(&self,
-  id, body: Vec<u8>)`, `async exists(&self, id) -> Result<bool, CacheError>`.
+  id, body: &str)` (the raw body, compressed before storing).
   Backend-swappable (Valkey now; file/`redb` later). `CacheError` is a
   `thiserror` type.
 - *Source abstraction* — new `TmdbSource { async movie(id) ->
@@ -492,12 +494,15 @@ the corpus lives in Valkey).
 - *Decorator* — `CachingSource { inner: Arc<TmdbClient>, cache:
   Arc<dyn MovieCache>, mode: CacheMode }` impls `TmdbSource`:
   - **hit** → `parse_movie(&decompress(cache.get(id)?))` — no API call.
-  - **miss + `auto`** → `inner.movie_body(id)` → `cache.put(id,
+  - **miss + `readwrite`** → `inner.movie_body(id)` → `cache.put(id,
     compress(body))` → `parse_movie(&body)`. (Populates the cache; a
     `NotFound` is returned as-is.)
-  - **miss + `only`** → `Err(TmdbError::NotCached { id })` — a new variant the
+  - **miss + `readonly`** → `inner.movie_body(id)` → `parse_movie(&body)` —
+    fetched from the API but **not** stored.
+  - **miss + `airgapped`** → `Err(TmdbError::NotCached { id })` — a variant the
     pool treats like `NotFound`: no write, no retry, counted `not_cached`.
-- *Modes* — `FILMFEST_TMDB_CACHE` = `off` (default) | `auto` | `only`. Per-run
+- *Modes* — `FILMFEST_TMDB_CACHE` = `off` (default) | `readwrite` |
+  `readonly` | `airgapped`. Per-run
   override: `start-crawl { "cache": "…" }` takes precedence when present
   (mirrors the existing per-run `limit`). The auto-crawl (first startup) uses
   the env default.

@@ -37,3 +37,60 @@ clippy: ## Lint the code
 
 clean: ## Remove build artifacts
 	cargo clean
+
+# Valkey response-cache sidecar (M2.I7). Controlled via make; NOT part of
+# `make run`. The daemon reaches it at redis://127.0.0.1:6379/0 (the default).
+# Data lives in a host dir under the data-dir (`$(DATA_DIR)cache`), bind-mounted
+# into the container. Run `make cache-up` before a readwrite/readonly/airgapped
+# crawl.
+CACHE_IMG  ?= valkey/valkey:8-alpine
+CACHE_PORT ?= 6379
+CACHE_NAME ?= filmfest-valkey
+# Log level: `notice` (default, lifecycle events only) or `debug` (every GET/SET,
+# for watching a crawl fill the cache via `make cache-follow`).
+CACHE_LOGLEVEL ?= notice
+# Absolute host path (Docker needs an absolute path for a bind mount; a
+# relative one is treated as a named volume). `abspath` also normalizes the
+# double-slash from the default `DATA_DIR`.
+CACHE_DIR  ?= $(abspath $(DATA_DIR)/cache)
+# Run as the invoking user so files written to the host cache dir are owned by
+# the current user (no permission issues on the bind mount). Override with
+# `make cache-up CACHE_USER=1000:1000`.
+CACHE_USER ?= $(shell id -u):$(shell id -g)
+
+# cache-up server args: --appendonly yes = log every write (AOF is the primary
+# crash-safety net). --loglevel = `notice` (default) or `debug` (every GET/SET,
+# for `make cache-follow`). --save "900 1" = RDB-snapshot the whole dataset
+# every 900 s (15 min) if at least 1 key changed (a secondary backup).
+# --maxmemory-policy noeviction = never evict (offline crawls need completeness).
+cache-up: ## Start the Valkey response-cache sidecar (docker, host cache dir)
+	mkdir -p "$(CACHE_DIR)"
+	docker run \
+		-d \
+		--name $(CACHE_NAME) \
+		--restart unless-stopped \
+		--user $(CACHE_USER) \
+		-p $(CACHE_PORT):6379 \
+		-v "$(CACHE_DIR):/data" \
+		$(CACHE_IMG) \
+		--appendonly yes \
+		--loglevel $(CACHE_LOGLEVEL) \
+		--save "900 1" \
+		--maxmemory-policy noeviction
+	@echo "valkey ready on :$(CACHE_PORT) (data dir $(CACHE_DIR); noeviction)"
+
+cache-down: ## Stop + remove the Valkey sidecar (host cache dir is kept)
+	docker rm -f $(CACHE_NAME) >/dev/null 2>&1 || true
+	@echo "valkey stopped (data dir $(CACHE_DIR) kept)"
+
+cache-wipe: ## Remove the Valkey host cache dir (drops the whole cache)
+	rm -rf "$(CACHE_DIR)"
+
+cache-follow: ## Follow the Valkey sidecar logs (re-attaches if it restarts)
+	while true; do docker logs -f $(CACHE_NAME); sleep 2; done
+
+cache-status: ## Show Valkey sidecar status (docker + PING)
+	docker ps --filter name=$(CACHE_NAME) --format '  {{.Names}}: {{.Status}}'
+	@docker exec $(CACHE_NAME) redis-cli -p 6379 PING 2>/dev/null | sed 's/^/  /' || echo "  (not running)"
+
+cache: cache-status ## Show Valkey sidecar status (alias)

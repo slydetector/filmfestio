@@ -17,6 +17,8 @@
 
 use std::path::PathBuf;
 
+use crate::cache::CacheMode;
+
 #[derive(Debug)]
 pub struct Config {
     // Used by the TMDB client; unused by the skeleton.
@@ -37,6 +39,13 @@ pub struct Config {
     /// Dev/testing cap on items crawled per run. A per-run `limit` (from the
     /// `start-crawl` action) takes precedence when present.
     pub tmdb_crawl_limit: Option<u64>,
+
+    // Response cache (M2.I7).
+    /// Default cache mode: `off` | `auto` | `only`. A per-run `cache` (from
+    /// `start-crawl`) takes precedence when present.
+    pub tmdb_cache_mode: CacheMode,
+    /// Valkey URL for the response cache (used by auto/only).
+    pub tmdb_cache_url: String,
 }
 
 type Lookup = dyn Fn(&str) -> Option<String>;
@@ -62,6 +71,18 @@ impl Config {
         let tmdb_progress_interval_secs =
             parse_u64(look, "FILMFEST_TMDB_PROGRESS_INTERVAL_SECS", 10)?;
         let tmdb_crawl_limit = parse_opt_u64(look, "FILMFEST_TMDB_CRAWL_LIMIT")?;
+        let tmdb_cache_mode = look("FILMFEST_TMDB_CACHE")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map_or(Ok(CacheMode::Off), |v| {
+                CacheMode::parse(&v).ok_or_else(|| {
+                    format!(
+                        "FILMFEST_TMDB_CACHE must be off|readwrite|readonly|airgapped, got {v:?}"
+                    )
+                })
+            })?;
+        let tmdb_cache_url =
+            look("FILMFEST_TMDB_CACHE_URL").unwrap_or_else(|| "redis://127.0.0.1:6379/0".into());
 
         Ok(Self {
             tmdb_api_key,
@@ -74,7 +95,32 @@ impl Config {
             tmdb_retries,
             tmdb_progress_interval_secs,
             tmdb_crawl_limit,
+            tmdb_cache_mode,
+            tmdb_cache_url,
         })
+    }
+}
+
+impl Default for Config {
+    /// A sensible test/dev baseline: a valid config (dummy key, ephemeral port,
+    /// fast crawl params, cache off). Tests override `data_dir` (and a field or
+    /// two) via `Config { data_dir, ..Config::default() }`; production builds
+    /// from the environment via `from_env`.
+    fn default() -> Self {
+        Self {
+            tmdb_api_key: "k".into(),
+            port: 0,
+            host: "0.0.0.0".into(),
+            data_dir: PathBuf::from("filmfest-data/"),
+            max_seed_records: None,
+            tmdb_rps_limit: 100.0,
+            tmdb_workers: 4,
+            tmdb_retries: 1,
+            tmdb_progress_interval_secs: 0,
+            tmdb_crawl_limit: None,
+            tmdb_cache_mode: CacheMode::default(),
+            tmdb_cache_url: "redis://127.0.0.1:6379/0".into(),
+        }
     }
 }
 
@@ -223,6 +269,8 @@ mod tests {
         assert_eq!(c.tmdb_retries, 5);
         assert_eq!(c.tmdb_progress_interval_secs, 10);
         assert_eq!(c.tmdb_crawl_limit, None);
+        assert_eq!(c.tmdb_cache_mode, CacheMode::Off);
+        assert_eq!(c.tmdb_cache_url, "redis://127.0.0.1:6379/0");
     }
 
     #[test]
@@ -234,6 +282,8 @@ mod tests {
             ("FILMFEST_TMDB_RETRIES", "2"),
             ("FILMFEST_TMDB_PROGRESS_INTERVAL_SECS", "0"),
             ("FILMFEST_TMDB_CRAWL_LIMIT", "500"),
+            ("FILMFEST_TMDB_CACHE", "readwrite"),
+            ("FILMFEST_TMDB_CACHE_URL", "redis://valkey:6379/0"),
         ])
         .unwrap();
         assert_eq!(c.tmdb_rps_limit, 10.0);
@@ -241,11 +291,19 @@ mod tests {
         assert_eq!(c.tmdb_retries, 2);
         assert_eq!(c.tmdb_progress_interval_secs, 0);
         assert_eq!(c.tmdb_crawl_limit, Some(500));
+        assert_eq!(c.tmdb_cache_mode, CacheMode::ReadWrite);
+        assert_eq!(c.tmdb_cache_url, "redis://valkey:6379/0");
     }
 
     #[test]
     fn bad_crawl_rps_fails() {
         let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_TMDB_RPS_LIMIT", "many")]).unwrap_err();
         assert!(e.contains("FILMFEST_TMDB_RPS_LIMIT"), "{e}");
+    }
+
+    #[test]
+    fn bad_cache_mode_fails() {
+        let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_TMDB_CACHE", "maybe")]).unwrap_err();
+        assert!(e.contains("FILMFEST_TMDB_CACHE"), "{e}");
     }
 }

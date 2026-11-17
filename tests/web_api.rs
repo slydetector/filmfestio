@@ -11,6 +11,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{Stub, gz_bytes, resp, seed_rows};
+use filmfest::cache::CacheMode;
 use filmfest::config::Config;
 use filmfest::state::{CrawlConfig, Daemon, Mode};
 use filmfest::store::Store;
@@ -27,16 +28,8 @@ fn d(y: i16, m: i8, day: i8) -> Date {
 
 fn test_cfg(dir: &Path) -> Config {
     Config {
-        tmdb_api_key: "k".into(),
-        port: 0,
-        host: "0.0.0.0".into(),
         data_dir: dir.to_path_buf(),
-        max_seed_records: None,
-        tmdb_rps_limit: 100.0,
-        tmdb_workers: 4,
-        tmdb_retries: 1,
-        tmdb_progress_interval_secs: 0,
-        tmdb_crawl_limit: None,
+        ..Config::default()
     }
 }
 
@@ -50,6 +43,8 @@ async fn make_app(dir: &Path, seed_base: String) -> AppState {
         retries: 1,
         progress_interval: Duration::ZERO,
         crawl_limit: None,
+        cache_mode: CacheMode::Off,
+        cache_url: "redis://127.0.0.1:6379/0".into(),
     };
     let daemon = Daemon::new(Arc::new(store), seed_base, tmdb, crawl);
     AppState::new(daemon, filmfest::log::init(), Arc::new(cfg))

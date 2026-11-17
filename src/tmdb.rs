@@ -8,10 +8,13 @@
 //! `release_dates`. Auth is the v3 `?api_key=<key>` query param on every call;
 //! the key is never persisted.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use thiserror::Error;
+
+use crate::ratelimit::RateLimiter;
 
 /// Production TMDB v3 API base.
 pub const API_BASE: &str = "https://api.themoviedb.org/3";
@@ -43,6 +46,23 @@ pub enum TmdbError {
     /// 200, but the body did not parse as a movie object.
     #[error("bad response body: {0}")]
     BadBody(String),
+    /// `only` cache mode: the id is not in the local cache (no API call made).
+    /// Treated like `NotFound`: no write, no retry, counted `not_cached`.
+    #[error("movie {id} not in cache (offline)")]
+    NotCached { id: i64 },
+    /// The response cache (Valkey) could not be read/written.
+    #[error("cache error: {0}")]
+    Cache(String),
+}
+
+/// The TMDB fetch boundary, abstracted so the crawl pool can run against the
+/// live client or a caching decorator (I7) without knowing which.
+#[allow(async_fn_in_trait)]
+pub trait TmdbSource: Send + Sync {
+    /// One movie: detail + release_dates in a single call.
+    async fn movie(&self, id: i64) -> Result<MoviePayload, TmdbError>;
+    /// Validate the API key (one cheap call). `Ok(())` when valid.
+    async fn validate_key(&self) -> Result<(), TmdbError>;
 }
 
 /// One `tmdb_releases` row (PK: movie_id, release_date, country, type,
@@ -99,21 +119,33 @@ pub struct MoviePayload {
     pub releases: Vec<ReleaseRow>,
 }
 
-/// The client. `base` is injectable so tests point it at the stub.
+/// The client. `base` is injectable so tests point it at the stub. Holds the
+/// shared rate limiter so `movie_body` paces the real API call — a cache hit
+/// (I7) never reaches the client and is therefore never paced.
 pub struct TmdbClient {
     http: reqwest::Client,
     base: String,
     api_key: String,
+    limiter: Arc<RateLimiter>,
+}
+
+impl TmdbSource for TmdbClient {
+    async fn movie(&self, id: i64) -> Result<MoviePayload, TmdbError> {
+        TmdbClient::movie(self, id).await
+    }
+    async fn validate_key(&self) -> Result<(), TmdbError> {
+        TmdbClient::validate_key(self).await
+    }
 }
 
 impl TmdbClient {
-    /// Production client (base = [`API_BASE`]).
-    pub fn new(api_key: &str) -> Self {
-        Self::with_base(API_BASE, api_key)
+    /// Production client (base = [`API_BASE`]), pacing `movie` at `limiter`.
+    pub fn new(api_key: &str, limiter: Arc<RateLimiter>) -> Self {
+        Self::with_base_limited(API_BASE, api_key, limiter)
     }
 
-    /// Client with an explicit base URL (tests point this at a stub).
-    pub fn with_base(base: &str, api_key: &str) -> Self {
+    /// Client with an explicit base URL + the shared rate limiter.
+    pub fn with_base_limited(base: &str, api_key: &str, limiter: Arc<RateLimiter>) -> Self {
         let http = reqwest::Client::builder()
             // 30 s bounds a single stalled request, not the whole crawl.
             .timeout(Duration::from_secs(30))
@@ -123,11 +155,26 @@ impl TmdbClient {
             http,
             base: base.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
+            limiter,
         }
     }
 
-    /// One movie: detail + release_dates in a single call.
+    /// Client with an explicit base URL and a no-pacing limiter (tests/stubs).
+    pub fn with_base(base: &str, api_key: &str) -> Self {
+        Self::with_base_limited(base, api_key, Arc::new(RateLimiter::unbounded()))
+    }
+
+    /// One movie: detail + release_dates in a single call (paced).
     pub async fn movie(&self, id: i64) -> Result<MoviePayload, TmdbError> {
+        let body = self.movie_body(id).await?;
+        parse_movie(&body)
+    }
+
+    /// One movie, returning the raw 200 response body (the JSON string). This
+    /// is the "rate-limit the origin" point: it paces via the shared limiter.
+    /// A cache hit (I7) never reaches it.
+    pub async fn movie_body(&self, id: i64) -> Result<String, TmdbError> {
+        self.limiter.acquire().await;
         let url = format!(
             "{}/movie/{id}?language=en-US&append_to_response=release_dates&api_key={}",
             self.base, self.api_key
@@ -138,7 +185,7 @@ impl TmdbClient {
             .send()
             .await
             .map_err(|e| TmdbError::Network(e.to_string()))?;
-        classify(resp, id).await
+        classify_body(resp, id).await
     }
 
     /// Validate the API key with one cheap call. 200 → Ok;
@@ -166,8 +213,10 @@ impl TmdbClient {
     }
 }
 
-/// Turn a completed response into a parsed payload or a classified error.
-async fn classify(resp: reqwest::Response, id: i64) -> Result<MoviePayload, TmdbError> {
+/// Turn a completed response into the raw 200 body or a classified error.
+/// (Parsing is split out to `parse_movie` so the cache can re-parse a stored
+/// body without an HTTP call.)
+async fn classify_body(resp: reqwest::Response, id: i64) -> Result<String, TmdbError> {
     let status = resp.status().as_u16();
     match status {
         404 => return Err(TmdbError::NotFound { id }),
@@ -183,7 +232,7 @@ async fn classify(resp: reqwest::Response, id: i64) -> Result<MoviePayload, Tmdb
         .text()
         .await
         .map_err(|e| TmdbError::Network(e.to_string()))?;
-    parse_movie(&body)
+    Ok(body)
 }
 
 /// Read the server's advised wait from a 429: the `Retry-After` header

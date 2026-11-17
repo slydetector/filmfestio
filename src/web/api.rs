@@ -92,7 +92,7 @@ async fn crawl_block(s: &AppState) -> Value {
     };
     json!({
         "done": done, "total": total, "rate": rate, "eta": eta,
-        "failures": p.failed(), "not_found": p.not_found(), "ok": p.ok(),
+        "failures": p.failed(), "not_found": p.not_found(), "not_cached": p.not_cached(), "ok": p.ok(),
         "rate_limited": p.rate_limited(),
     })
 }
@@ -340,9 +340,22 @@ pub(crate) async fn start_crawl(
     })?;
 
     let limit = body.limit;
-    s.daemon.clone().spawn_crawl(limit, "start-crawl");
+    let cache = match &body.cache {
+        Some(v) => match crate::cache::CacheMode::parse(v) {
+            Some(m) => Some(m),
+            None => {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("cache must be off|readwrite|readonly|airgapped, got {v:?}") }),
+                ));
+            }
+        },
+        None => None,
+    };
+    s.daemon.clone().spawn_crawl(limit, cache, "start-crawl");
 
-    let mut r = JsonResponse(json!({ "state": "crawl", "limit": limit })).into_response();
+    let mut r = JsonResponse(json!({ "state": "crawl", "limit": limit, "cache": body.cache }))
+        .into_response();
     *r.status_mut() = StatusCode::ACCEPTED;
     Ok(r)
 }
@@ -350,6 +363,8 @@ pub(crate) async fn start_crawl(
 #[derive(Deserialize)]
 pub(crate) struct StartCrawlBody {
     limit: Option<u64>,
+    /// Per-run cache-mode override: `off` | `auto` | `only` (default = config).
+    cache: Option<String>,
 }
 
 pub(crate) async fn pause(State(s): State<AppState>) -> JsonResponse<Value> {

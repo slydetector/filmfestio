@@ -250,6 +250,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::CacheMode;
     use crate::store::writer::{DiffResult, SeedRow};
     use crate::tmdb::{MovieCols, MoviePayload, ReleaseRow};
 
@@ -265,6 +266,8 @@ mod tests {
             tmdb_retries: 5,
             tmdb_progress_interval_secs: 10,
             tmdb_crawl_limit: None,
+            tmdb_cache_mode: CacheMode::Off,
+            tmdb_cache_url: "redis://127.0.0.1:6379/0".into(),
         }
     }
 

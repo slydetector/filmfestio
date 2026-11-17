@@ -16,16 +16,8 @@ use jiff::civil::Date;
 
 fn test_cfg(dir: &std::path::Path) -> Config {
     Config {
-        tmdb_api_key: "k".into(),
-        port: 0,
-        host: "0.0.0.0".into(),
         data_dir: dir.to_path_buf(),
-        max_seed_records: None,
-        tmdb_rps_limit: 100.0,
-        tmdb_workers: 4,
-        tmdb_retries: 1,
-        tmdb_progress_interval_secs: 0,
-        tmdb_crawl_limit: None,
+        ..Config::default()
     }
 }
 

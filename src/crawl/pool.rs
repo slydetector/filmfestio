@@ -14,9 +14,8 @@ use jiff::Timestamp;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::ratelimit::RateLimiter;
 use crate::store::writer::WriteJob;
-use crate::tmdb::{MoviePayload, TmdbClient, TmdbError};
+use crate::tmdb::{MoviePayload, TmdbError, TmdbSource};
 
 /// Pool tuning.
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +53,7 @@ pub struct CrawlProgress {
     total: AtomicU64,
     ok: AtomicU64,
     not_found: AtomicU64,
+    not_cached: AtomicU64,
     failed: AtomicU64,
     /// 429 rate-limit responses observed (retried); does not bump `done`.
     rate_limited: AtomicU64,
@@ -67,6 +67,7 @@ impl CrawlProgress {
             total: AtomicU64::new(total),
             ok: AtomicU64::new(0),
             not_found: AtomicU64::new(0),
+            not_cached: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             rate_limited: AtomicU64::new(0),
             started_millis: AtomicI64::new(Timestamp::now().as_millisecond()),
@@ -83,6 +84,9 @@ impl CrawlProgress {
     }
     pub fn not_found(&self) -> u64 {
         self.not_found.load(Ordering::Relaxed)
+    }
+    pub fn not_cached(&self) -> u64 {
+        self.not_cached.load(Ordering::Relaxed)
     }
     pub fn failed(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
@@ -108,11 +112,11 @@ impl CrawlProgress {
 }
 
 /// Run the pool over `ids`. `Ok(())` when every id settles; `Err(reason)` if
-/// the run aborted on a 401/403.
-pub async fn run(
+/// the run aborted on a 401/403. `client` is any [`TmdbSource`] (the live
+/// client, or a `CachingSource`); pacing lives in the source, not here.
+pub async fn run<S: TmdbSource>(
     ids: Vec<i64>,
-    client: &TmdbClient,
-    limiter: &RateLimiter,
+    client: &S,
     writer_tx: &mpsc::Sender<WriteJob>,
     progress: &CrawlProgress,
     cfg: &PoolConfig,
@@ -127,8 +131,8 @@ pub async fn run(
         .map({
             let abort = abort.clone();
             move |id| {
-                let (client, limiter, writer_tx, progress, cfg, token) =
-                    (client, limiter, writer_tx, progress, cfg, token);
+                let (client, writer_tx, progress, cfg, token) =
+                    (client, writer_tx, progress, cfg, token);
                 let abort = abort.clone();
                 async move {
                     // Cancelled (shutdown): skip, don't fetch.
@@ -139,7 +143,7 @@ pub async fn run(
                     if abort.flag.load(Ordering::Relaxed) {
                         return Ok(());
                     }
-                    fetch_and_write(id, client, limiter, writer_tx, progress, &abort, cfg).await
+                    fetch_and_write(id, client, writer_tx, progress, &abort, cfg).await
                 }
             }
         })
@@ -159,13 +163,15 @@ pub async fn run(
 }
 
 /// The log line for a progress snapshot: `done/total (pct) rate/s eta/s
-/// ok=… not_found=… failed=…` (the log ticker uses it).
-pub fn progress_line(p: &CrawlProgress) -> String {
+/// ok=… not_found=… failed=…` (the log ticker uses it). `rate` is the
+/// per-second throughput over the *most recent interval* — the caller measures
+/// it (from the previous sample) so the line reflects current speed rather than
+/// a cumulative average, which decays toward the steady rate and misleads
+/// during an initial burst.
+pub fn progress_line(p: &CrawlProgress, rate: f64) -> String {
     let done = p.done();
     let total = p.total();
     let pct = (done * 100).checked_div(total).unwrap_or(100);
-    let elapsed = ((Timestamp::now() - p.started_at()).as_millis() as f64 / 1000.0).max(1e-9);
-    let rate = done as f64 / elapsed;
     let eta = if rate > 0.0 {
         (total - done) as f64 / rate
     } else {
@@ -173,9 +179,10 @@ pub fn progress_line(p: &CrawlProgress) -> String {
     };
     let eta_h = crate::util::humanize_secs(eta);
     format!(
-        "crawl in progress: {done}/{total} ({pct}%) rate={rate:.1}/s eta={eta_h} ok={} not_found={} failed={} rate_limited={}",
+        "crawl in progress: {done}/{total} ({pct}%) rate={rate:.1}/s eta={eta_h} ok={} not_found={} not_cached={} failed={} rate_limited={}",
         p.ok(),
         p.not_found(),
+        p.not_cached(),
         p.failed(),
         p.rate_limited()
     )
@@ -183,20 +190,24 @@ pub fn progress_line(p: &CrawlProgress) -> String {
 
 /// One id through the full lifecycle: fetch (with retry/backoff), then either
 /// queue the upsert (200) or record the outcome with no write.
-async fn fetch_and_write(
+async fn fetch_and_write<S: TmdbSource>(
     id: i64,
-    client: &TmdbClient,
-    limiter: &RateLimiter,
+    client: &S,
     writer_tx: &mpsc::Sender<WriteJob>,
     progress: &CrawlProgress,
     abort: &Abort,
     cfg: &PoolConfig,
 ) -> Result<(), TmdbError> {
-    let payload = match fetch_with_retry(id, client, limiter, cfg, progress).await {
+    let payload = match fetch_with_retry(id, client, cfg, progress).await {
         Ok(p) => p,
         // 404: no write, no retry — the id stays unfetched.
         Err(TmdbError::NotFound { .. }) => {
             progress.bump(&progress.not_found);
+            return Ok(());
+        }
+        // `only` cache mode: not cached, no fetch — no write, counted not_cached.
+        Err(TmdbError::NotCached { .. }) => {
+            progress.bump(&progress.not_cached);
             return Ok(());
         }
         // 401/403: bad key — abort the whole run.
@@ -235,16 +246,14 @@ async fn fetch_and_write(
 /// policy. `NotFound`/`Auth` return immediately (no retry); `RateLimited`
 /// honors `Retry-After` (else backoff); `Server`/`Network`/`BadBody` back off
 /// up to `retries`.
-async fn fetch_with_retry(
+async fn fetch_with_retry<S: TmdbSource>(
     id: i64,
-    client: &TmdbClient,
-    limiter: &RateLimiter,
+    client: &S,
     cfg: &PoolConfig,
     progress: &CrawlProgress,
 ) -> Result<MoviePayload, TmdbError> {
     let mut attempt = 0u32;
     loop {
-        limiter.acquire().await;
         match client.movie(id).await {
             Ok(p) => return Ok(p),
             Err(TmdbError::NotFound { .. }) => return Err(TmdbError::NotFound { id }),

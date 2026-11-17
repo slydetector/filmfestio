@@ -49,6 +49,13 @@ impl RateLimiter {
         Self::new(DEFAULT_RPS, DEFAULT_BURST)
     }
 
+    /// A high-rate limiter that effectively never paces (tests + stubs). A
+    /// real `RateLimiter` requires `rate >= 1`, so "unbounded" is a very high
+    /// rate rather than zero.
+    pub fn unbounded() -> Self {
+        Self::new(1_000_000, 1_000_000)
+    }
+
     /// Production defaults, `Arc`-ready for sharing across workers.
     pub fn production_shared() -> Arc<Self> {
         Arc::new(Self::production())

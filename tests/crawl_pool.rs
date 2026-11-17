@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use common::{Stub, resp, resp_headers};
 use filmfest::config::Config;
 use filmfest::crawl::pool::{self, CrawlProgress, PoolConfig};
-use filmfest::ratelimit::RateLimiter;
 use filmfest::store::Store;
 use filmfest::tmdb::TmdbClient;
 use tokio_util::sync::CancellationToken;
@@ -30,16 +29,8 @@ fn small_body(id: i64) -> String {
 
 fn test_cfg(dir: &std::path::Path) -> Config {
     Config {
-        tmdb_api_key: "k".into(),
-        port: 0,
-        host: "0.0.0.0".into(),
         data_dir: dir.to_path_buf(),
-        max_seed_records: None,
-        tmdb_rps_limit: 100.0,
-        tmdb_workers: 4,
-        tmdb_retries: 1,
-        tmdb_progress_interval_secs: 0,
-        tmdb_crawl_limit: None,
+        ..Config::default()
     }
 }
 
@@ -68,19 +59,9 @@ async fn run(
 ) -> (Result<(), String>, Arc<CrawlProgress>) {
     let base = format!("http://{}", stub.addr);
     let client = TmdbClient::with_base(&base, "k");
-    let limiter = RateLimiter::new(10_000, 10_000); // never paces a small test
     let progress = Arc::new(CrawlProgress::new(ids.len() as u64));
     let token = CancellationToken::new(); // not cancelled in the shared helper
-    let res = pool::run(
-        ids,
-        &client,
-        &limiter,
-        &s.writer_tx(),
-        &progress,
-        cfg,
-        &token,
-    )
-    .await;
+    let res = pool::run(ids, &client, &s.writer_tx(), &progress, cfg, &token).await;
     (res, progress)
 }
 
@@ -303,14 +284,12 @@ async fn cancelled_token_skips_all_and_returns_promptly() {
     token.cancel(); // cancelled before the run starts
     let base = format!("http://{}", stub.addr);
     let client = TmdbClient::with_base(&base, "k");
-    let limiter = RateLimiter::new(10_000, 10_000);
     let progress = Arc::new(CrawlProgress::new(50));
 
     let start = Instant::now();
     let res = pool::run(
         (1..=50).collect(),
         &client,
-        &limiter,
         &s.writer_tx(),
         &progress,
         &cfg_test(),
@@ -337,12 +316,12 @@ async fn cancelled_token_skips_all_and_returns_promptly() {
 #[tokio::test]
 async fn progress_line_format() {
     let p = CrawlProgress::new(10);
-    let line = pool::progress_line(&p);
+    let line = pool::progress_line(&p, 12.0);
     assert!(line.starts_with("crawl in progress: 0/10 (0%)"), "{line}");
     assert!(line.contains("rate="), "{line}");
     assert!(line.contains("eta="), "{line}");
     assert!(
-        line.contains("ok=0 not_found=0 failed=0 rate_limited=0"),
+        line.contains("ok=0 not_found=0 not_cached=0 failed=0 rate_limited=0"),
         "{line}"
     );
 }

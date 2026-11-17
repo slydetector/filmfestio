@@ -15,15 +15,16 @@ use serde::Serialize;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::cache::valkey::ValkeyCache;
+use crate::cache::{CacheMode, CachingSource};
 use crate::crawl::pool::CrawlProgress;
 use crate::crawl::{planner, pool};
-use crate::ratelimit::RateLimiter;
 use crate::seed;
 use crate::seed::acquire::DownloadOpts;
 use crate::seed::stream::{self, IngestReport, SeedStreamError};
 use crate::store::Store;
 use crate::store::writer::{self, WriteJob};
-use crate::tmdb::TmdbClient;
+use crate::tmdb::{TmdbClient, TmdbSource};
 
 /// Daemon operating mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -60,6 +61,10 @@ pub struct CrawlConfig {
     pub progress_interval: Duration,
     /// Dev/testing cap on items per run (per-run `limit` takes precedence).
     pub crawl_limit: Option<u64>,
+    /// Default response-cache mode (per-run `cache` override takes precedence).
+    pub cache_mode: CacheMode,
+    /// Valkey URL for the response cache (used by auto/only).
+    pub cache_url: String,
 }
 
 /// The single source for a completed crawl's run row, logs, and API response.
@@ -68,6 +73,7 @@ pub struct CrawlReport {
     pub ids: i64,
     pub upserts: i64,
     pub not_found: i64,
+    pub not_cached: i64,
     pub failures: i64,
     pub duration_ms: i64,
     pub aborted: bool,
@@ -80,6 +86,8 @@ pub enum CrawlRunError {
     Key(String),
     #[error("plan failed: {0}")]
     Plan(String),
+    #[error("cache unavailable: {0}")]
+    Cache(String),
     #[error("crawl run failed: {0}")]
     Run(String),
 }
@@ -105,10 +113,9 @@ pub struct Daemon {
     events: tokio::sync::broadcast::Sender<ModeEvent>,
     /// Base URL for seed downloads (injectable for tests).
     seed_base: String,
-    /// TMDB client (key validation + the pool's fetches).
+    /// TMDB client (key validation + the pool's fetches). Owns the rate
+    /// limiter, which paces real API calls (a cache hit never reaches it).
     tmdb: Arc<TmdbClient>,
-    /// The single shared rate limiter (across the pool's workers).
-    limiter: Arc<RateLimiter>,
     /// Crawl run parameters.
     crawl: CrawlConfig,
     /// The in-flight crawl's progress, or `None` when not crawling. Read by the
@@ -138,7 +145,6 @@ impl Daemon {
             events,
             seed_base,
             tmdb,
-            limiter: Arc::new(RateLimiter::new(crawl.rps, crawl.workers)),
             crawl,
             current_progress: Arc::new(RwLock::new(None)),
             cancel: CancellationToken::new(),
@@ -160,11 +166,16 @@ impl Daemon {
     /// Launch a crawl as a tracked background task. The handle is stored in
     /// `crawl_task` so shutdown can cancel + join it before closing the store.
     /// `label` names the completion log. Fire-and-forget.
-    pub fn spawn_crawl(self: Arc<Self>, limit: Option<u64>, label: &'static str) {
+    pub fn spawn_crawl(
+        self: Arc<Self>,
+        limit: Option<u64>,
+        cache: Option<CacheMode>,
+        label: &'static str,
+    ) {
         let label = label.to_string();
         let daemon = self.clone();
         let child = tokio::spawn(async move {
-            let res = daemon.run_crawl(limit).await;
+            let res = daemon.run_crawl(limit, cache).await;
             match &res {
                 Ok(r) => tracing::info!(
                     ids = r.ids,
@@ -253,14 +264,29 @@ impl Daemon {
     /// rollups. The caller must have called `begin_crawl` first; this returns
     /// the daemon to `Steady` on every path. `limit` (per-run) takes
     /// precedence over the config `crawl_limit`.
-    pub async fn run_crawl(&self, limit: Option<u64>) -> Result<CrawlReport, CrawlRunError> {
+    pub async fn run_crawl(
+        &self,
+        limit: Option<u64>,
+        cache: Option<CacheMode>,
+    ) -> Result<CrawlReport, CrawlRunError> {
         let started = Timestamp::now();
         let effective_limit = limit.or(self.crawl.crawl_limit);
+        let effective_cache = cache.unwrap_or(self.crawl.cache_mode);
+
+        // Build the fetch source (live client, or a caching decorator). In
+        // `only` mode there is no API, so `validate_key` is a no-op.
+        let source = match self.build_source(effective_cache).await {
+            Ok(s) => s,
+            Err(e) => {
+                self.finish_failed(started, self.crawl.cache_mode).await;
+                return Err(e);
+            }
+        };
 
         // (1) Fail fast on a bad key — no crawl without a valid key. A failed
         // key still records a run row (status 'failed').
-        if let Err(e) = self.tmdb.validate_key().await {
-            self.finish_failed(started).await;
+        if let Err(e) = source.validate_key().await {
+            self.finish_failed(started, effective_cache).await;
             return Err(CrawlRunError::Key(e.to_string()));
         }
 
@@ -272,7 +298,7 @@ impl Daemon {
         let plan = match planner::plan(&self.store.pool(), opts).await {
             Ok(p) => p,
             Err(e) => {
-                self.finish_failed(started).await;
+                self.finish_failed(started, effective_cache).await;
                 return Err(CrawlRunError::Plan(e.to_string()));
             }
         };
@@ -286,8 +312,7 @@ impl Daemon {
         // (4) Run the pool over the id list.
         let res = pool::run(
             plan.ids,
-            &self.tmdb,
-            &self.limiter,
+            &source,
             &self.store.writer_tx(),
             &progress,
             &pool::PoolConfig {
@@ -304,6 +329,7 @@ impl Daemon {
             ids: plan.total as i64,
             upserts: progress.ok() as i64,
             not_found: progress.not_found() as i64,
+            not_cached: progress.not_cached() as i64,
             failures: progress.failed() as i64,
             duration_ms: (Timestamp::now() - started).as_millis() as i64,
             aborted,
@@ -316,8 +342,10 @@ impl Daemon {
             total = progress.total(),
             ok = progress.ok(),
             not_found = progress.not_found(),
+            not_cached = progress.not_cached(),
             failed = progress.failed(),
             rate_limited = progress.rate_limited(),
+            cache = effective_cache.as_str(),
             duration = crate::util::humanize_secs(report.duration_ms as f64 / 1000.0),
             "crawl complete"
         );
@@ -325,36 +353,64 @@ impl Daemon {
 
         // (5) Record the run (always) and the rollups (only on success).
         let failed = run_err.is_err();
-        self.record_crawl(started, &report, failed).await;
+        self.record_crawl(started, &report, failed, effective_cache)
+            .await;
         self.end_crawl().await;
 
         run_err.map(|()| report)
     }
 
+    /// Build the fetch source for a run: the live client in `off` mode, or a
+    /// `CachingSource` in front of it (auto/only). In `auto`/`only` the cache
+    /// must be reachable (bounded `ValkeyCache::connect`).
+    async fn build_source(
+        &self,
+        mode: CacheMode,
+    ) -> Result<CachingSource<ValkeyCache>, CrawlRunError> {
+        let cache: Option<Arc<ValkeyCache>> = match mode {
+            CacheMode::Off => None,
+            _ => Some(Arc::new(
+                ValkeyCache::connect(&self.crawl.cache_url)
+                    .await
+                    .map_err(|e| CrawlRunError::Cache(e.to_string()))?,
+            )),
+        };
+        Ok(CachingSource::new(self.tmdb.clone(), cache, mode))
+    }
+
     /// Record a zeroed, failed run row and return to Steady (early-failure
     /// paths: bad key, plan error).
-    async fn finish_failed(&self, started: Timestamp) {
+    async fn finish_failed(&self, started: Timestamp, cache: CacheMode) {
         let report = CrawlReport {
             ids: 0,
             upserts: 0,
             not_found: 0,
+            not_cached: 0,
             failures: 0,
             duration_ms: (Timestamp::now() - started).as_millis() as i64,
             aborted: false,
         };
-        self.record_crawl(started, &report, true).await;
+        self.record_crawl(started, &report, true, cache).await;
         self.end_crawl().await;
     }
 
     /// Record a `tmdb_runs` row (always) and, on success, refresh the
     /// `app_state` rollups (`crawl_started_at`, `crawl_finished_at`,
     /// `movies_ok`). A failed run leaves the rollups at their last good values.
-    async fn record_crawl(&self, started: Timestamp, report: &CrawlReport, failed: bool) {
+    async fn record_crawl(
+        &self,
+        started: Timestamp,
+        report: &CrawlReport,
+        failed: bool,
+        cache: CacheMode,
+    ) {
         let status = if failed { "failed" } else { "ok" };
         let detail = serde_json::json!({
             "status": status,
             "rate": self.crawl.rps,
             "workers": self.crawl.workers,
+            "cache": cache.as_str(),
+            "not_cached": report.not_cached,
             "aborted": report.aborted,
         })
         .to_string();
@@ -407,12 +463,27 @@ impl Daemon {
             let mut t = tokio::time::interval(interval);
             t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             t.tick().await; // first tick is immediate; skip it
+            // Rate is measured over the most recent interval (the ticker cadence),
+            // not as a cumulative average — so the line reflects the current crawl
+            // speed rather than decaying toward it.
+            let mut prev_done = progress2.done();
+            let mut prev_time = Timestamp::now();
             loop {
                 t.tick().await;
-                if progress2.done() >= progress2.total() {
+                let now = Timestamp::now();
+                let done = progress2.done();
+                let window = (now - prev_time).as_millis() as f64 / 1000.0;
+                let rate = if window > 0.0 {
+                    (done - prev_done) as f64 / window
+                } else {
+                    0.0
+                };
+                prev_done = done;
+                prev_time = now;
+                if done >= progress2.total() {
                     break;
                 }
-                tracing::info!("{}", pool::progress_line(&progress2));
+                tracing::info!("{}", pool::progress_line(&progress2, rate));
             }
         })
     }
@@ -494,7 +565,7 @@ impl Daemon {
         if movies == 0 {
             tracing::info!("corpus empty — auto-crawl starting");
             if self.begin_crawl().await.is_ok() {
-                self.spawn_crawl(None, "auto-crawl");
+                self.spawn_crawl(None, None, "auto-crawl");
             }
         } else {
             tracing::info!(movies, "corpus present — no auto-crawl");
