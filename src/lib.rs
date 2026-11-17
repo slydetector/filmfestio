@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod log;
+pub mod ratelimit;
 pub mod seed;
 pub mod shutdown;
 pub mod state;
