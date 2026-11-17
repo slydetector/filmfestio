@@ -54,6 +54,8 @@ pub struct CrawlProgress {
     ok: AtomicU64,
     not_found: AtomicU64,
     failed: AtomicU64,
+    /// 429 rate-limit responses observed (retried); does not bump `done`.
+    rate_limited: AtomicU64,
     started_millis: AtomicI64,
 }
 
@@ -65,6 +67,7 @@ impl CrawlProgress {
             ok: AtomicU64::new(0),
             not_found: AtomicU64::new(0),
             failed: AtomicU64::new(0),
+            rate_limited: AtomicU64::new(0),
             started_millis: AtomicI64::new(Timestamp::now().as_millisecond()),
         }
     }
@@ -82,6 +85,13 @@ impl CrawlProgress {
     }
     pub fn failed(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
+    }
+    pub fn rate_limited(&self) -> u64 {
+        self.rate_limited.load(Ordering::Relaxed)
+    }
+    /// Count a 429 response (a retry, not a settled id — does not bump `done`).
+    pub fn count_rate_limited(&self) {
+        self.rate_limited.fetch_add(1, Ordering::Relaxed);
     }
     pub fn started_at(&self) -> Timestamp {
         Timestamp::from_millisecond(self.started_millis.load(Ordering::Relaxed))
@@ -142,6 +152,28 @@ pub async fn run(
     Ok(())
 }
 
+/// The log line for a progress snapshot: `done/total (pct) rate/s eta/s
+/// ok=… not_found=… failed=…` (the log ticker uses it).
+pub fn progress_line(p: &CrawlProgress) -> String {
+    let done = p.done();
+    let total = p.total();
+    let pct = (done * 100).checked_div(total).unwrap_or(100);
+    let elapsed = ((Timestamp::now() - p.started_at()).as_millis() as f64 / 1000.0).max(1e-9);
+    let rate = done as f64 / elapsed;
+    let eta = if rate > 0.0 {
+        (total - done) as f64 / rate
+    } else {
+        0.0
+    };
+    format!(
+        "crawl in progress: {done}/{total} ({pct}%) rate={rate:.1}/s eta={eta:.1}s ok={} not_found={} failed={} rate_limited={}",
+        p.ok(),
+        p.not_found(),
+        p.failed(),
+        p.rate_limited()
+    )
+}
+
 /// One id through the full lifecycle: fetch (with retry/backoff), then either
 /// queue the upsert (200) or record the outcome with no write.
 async fn fetch_and_write(
@@ -153,7 +185,7 @@ async fn fetch_and_write(
     abort: &Abort,
     cfg: &PoolConfig,
 ) -> Result<(), TmdbError> {
-    let payload = match fetch_with_retry(id, client, limiter, cfg).await {
+    let payload = match fetch_with_retry(id, client, limiter, cfg, progress).await {
         Ok(p) => p,
         // 404: no write, no retry — the id stays unfetched.
         Err(TmdbError::NotFound { .. }) => {
@@ -201,6 +233,7 @@ async fn fetch_with_retry(
     client: &TmdbClient,
     limiter: &RateLimiter,
     cfg: &PoolConfig,
+    progress: &CrawlProgress,
 ) -> Result<MoviePayload, TmdbError> {
     let mut attempt = 0u32;
     loop {
@@ -213,6 +246,9 @@ async fn fetch_with_retry(
                 attempt += 1;
                 if attempt > cfg.retries {
                     return Err(e);
+                }
+                if matches!(&e, TmdbError::RateLimited { .. }) {
+                    progress.count_rate_limited();
                 }
                 let wait = match &e {
                     // Server's advised wait (already capped at 60 s by the client).

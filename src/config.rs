@@ -7,6 +7,11 @@
 //! | `FILMFEST_HOST`     | `0.0.0.0`     | HTTP bind host                   |
 //! | `FILMFEST_DATA_DIR` | `filmfest-data/` | Data dir (SQLite db lives here)|
 //! | `FILMFEST_MAX_SEED_RECORDS` | (unset = all) | Dev/testing: process only the first N seed records |
+//! | `FILMFEST_TMDB_RPS_LIMIT`   | `38`          | TMDB request-per-second cap (the single shared limiter) |
+//! | `FILMFEST_TMDB_WORKERS`     | `24`          | Concurrent in-flight TMDB fetches in the crawl pool |
+//! | `FILMFEST_TMDB_RETRIES`     | `5`           | Retries per id for 429/5xx/network before counting it failed |
+//! | `FILMFEST_TMDB_PROGRESS_INTERVAL_SECS` | `10`  | Log-ticker interval; `0` = off |
+//! | `FILMFEST_TMDB_CRAWL_LIMIT`  | (unset = all) | Dev/testing: cap items crawled per run (overrides per-run `limit` only if that is absent) |
 //!
 //! Logging: `RUST_LOG` only (default `filmfest=debug`) — no project-specific variable.
 
@@ -23,6 +28,15 @@ pub struct Config {
     /// `None` = whole seed file. `Some(n)` = first n records only
     /// (dev/testing — the real seed is 1.3M lines).
     pub max_seed_records: Option<u64>,
+
+    // Crawl (M2).
+    pub tmdb_rps_limit: f64,
+    pub tmdb_workers: usize,
+    pub tmdb_retries: u32,
+    pub tmdb_progress_interval_secs: u64,
+    /// Dev/testing cap on items crawled per run. A per-run `limit` (from the
+    /// `start-crawl` action) takes precedence when present.
+    pub tmdb_crawl_limit: Option<u64>,
 }
 
 type Lookup = dyn Fn(&str) -> Option<String>;
@@ -42,6 +56,12 @@ impl Config {
         let data_dir =
             PathBuf::from(look("FILMFEST_DATA_DIR").unwrap_or_else(|| "filmfest-data/".into()));
         let max_seed_records = parse_opt_u64(look, "FILMFEST_MAX_SEED_RECORDS")?;
+        let tmdb_rps_limit = parse_f64(look, "FILMFEST_TMDB_RPS_LIMIT", 38.0)?;
+        let tmdb_workers = parse_usize(look, "FILMFEST_TMDB_WORKERS", 24)?;
+        let tmdb_retries = parse_u32(look, "FILMFEST_TMDB_RETRIES", 5)?;
+        let tmdb_progress_interval_secs =
+            parse_u64(look, "FILMFEST_TMDB_PROGRESS_INTERVAL_SECS", 10)?;
+        let tmdb_crawl_limit = parse_opt_u64(look, "FILMFEST_TMDB_CRAWL_LIMIT")?;
 
         Ok(Self {
             tmdb_api_key,
@@ -49,6 +69,11 @@ impl Config {
             host,
             data_dir,
             max_seed_records,
+            tmdb_rps_limit,
+            tmdb_workers,
+            tmdb_retries,
+            tmdb_progress_interval_secs,
+            tmdb_crawl_limit,
         })
     }
 }
@@ -75,6 +100,54 @@ fn parse_u16(look: &Lookup, key: &str, default: u16) -> Result<u16, String> {
     }
     v.parse::<u16>()
         .map_err(|_| format!("{key} must be a port number (1-65535), got `{v}`"))
+}
+
+fn parse_f64(look: &Lookup, key: &str, default: f64) -> Result<f64, String> {
+    let Some(v) = look(key) else {
+        return Ok(default);
+    };
+    if v.trim().is_empty() {
+        return Ok(default);
+    }
+    v.trim()
+        .parse::<f64>()
+        .map_err(|_| format!("{key} must be a number, got `{v}`"))
+}
+
+fn parse_usize(look: &Lookup, key: &str, default: usize) -> Result<usize, String> {
+    let Some(v) = look(key) else {
+        return Ok(default);
+    };
+    if v.trim().is_empty() {
+        return Ok(default);
+    }
+    v.trim()
+        .parse::<usize>()
+        .map_err(|_| format!("{key} must be a positive integer, got `{v}`"))
+}
+
+fn parse_u32(look: &Lookup, key: &str, default: u32) -> Result<u32, String> {
+    let Some(v) = look(key) else {
+        return Ok(default);
+    };
+    if v.trim().is_empty() {
+        return Ok(default);
+    }
+    v.trim()
+        .parse::<u32>()
+        .map_err(|_| format!("{key} must be a positive integer, got `{v}`"))
+}
+
+fn parse_u64(look: &Lookup, key: &str, default: u64) -> Result<u64, String> {
+    let Some(v) = look(key) else {
+        return Ok(default);
+    };
+    if v.trim().is_empty() {
+        return Ok(default);
+    }
+    v.trim()
+        .parse::<u64>()
+        .map_err(|_| format!("{key} must be a positive integer, got `{v}`"))
 }
 
 #[cfg(test)]
@@ -140,5 +213,39 @@ mod tests {
     fn bad_port_fails() {
         let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_PORT", "nope")]).unwrap_err();
         assert!(e.contains("FILMFEST_PORT"), "{e}");
+    }
+
+    #[test]
+    fn crawl_defaults() {
+        let c = cfg(&[("TMDB_API_KEY", "k")]).unwrap();
+        assert_eq!(c.tmdb_rps_limit, 38.0);
+        assert_eq!(c.tmdb_workers, 24);
+        assert_eq!(c.tmdb_retries, 5);
+        assert_eq!(c.tmdb_progress_interval_secs, 10);
+        assert_eq!(c.tmdb_crawl_limit, None);
+    }
+
+    #[test]
+    fn crawl_overrides() {
+        let c = cfg(&[
+            ("TMDB_API_KEY", "k"),
+            ("FILMFEST_TMDB_RPS_LIMIT", "10"),
+            ("FILMFEST_TMDB_WORKERS", "4"),
+            ("FILMFEST_TMDB_RETRIES", "2"),
+            ("FILMFEST_TMDB_PROGRESS_INTERVAL_SECS", "0"),
+            ("FILMFEST_TMDB_CRAWL_LIMIT", "500"),
+        ])
+        .unwrap();
+        assert_eq!(c.tmdb_rps_limit, 10.0);
+        assert_eq!(c.tmdb_workers, 4);
+        assert_eq!(c.tmdb_retries, 2);
+        assert_eq!(c.tmdb_progress_interval_secs, 0);
+        assert_eq!(c.tmdb_crawl_limit, Some(500));
+    }
+
+    #[test]
+    fn bad_crawl_rps_fails() {
+        let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_TMDB_RPS_LIMIT", "many")]).unwrap_err();
+        assert!(e.contains("FILMFEST_TMDB_RPS_LIMIT"), "{e}");
     }
 }

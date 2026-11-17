@@ -12,8 +12,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{Stub, gz_bytes, resp, seed_rows};
 use filmfest::config::Config;
-use filmfest::state::{Daemon, Mode};
+use filmfest::state::{CrawlConfig, Daemon, Mode};
 use filmfest::store::Store;
+use filmfest::tmdb::TmdbClient;
 use filmfest::web::AppState;
 use filmfest::web::router;
 use jiff::civil::Date;
@@ -31,13 +32,26 @@ fn test_cfg(dir: &Path) -> Config {
         host: "0.0.0.0".into(),
         data_dir: dir.to_path_buf(),
         max_seed_records: None,
+        tmdb_rps_limit: 100.0,
+        tmdb_workers: 4,
+        tmdb_retries: 1,
+        tmdb_progress_interval_secs: 0,
+        tmdb_crawl_limit: None,
     }
 }
 
 async fn make_app(dir: &Path, seed_base: String) -> AppState {
     let cfg = test_cfg(dir);
     let store = Store::init(&cfg, None).await.unwrap();
-    let daemon = Daemon::new(Arc::new(store), seed_base);
+    let tmdb = Arc::new(TmdbClient::with_base(&seed_base, "k"));
+    let crawl = CrawlConfig {
+        rps: 100,
+        workers: 4,
+        retries: 1,
+        progress_interval: Duration::ZERO,
+        crawl_limit: None,
+    };
+    let daemon = Daemon::new(Arc::new(store), seed_base, tmdb, crawl);
     AppState::new(daemon, filmfest::log::init(), Arc::new(cfg))
 }
 
@@ -268,4 +282,135 @@ async fn ui_index_and_manifest() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v["id"], "community.filmfest");
     assert_eq!(v["types"][0], "movie");
+}
+
+// ── start-crawl orchestration ──────────────────────────────────────
+
+const CRAWL_FIXTURE: &str = include_str!("fixtures/minotaur_848700.json");
+const CRAWL_MOVIE_ID: i64 = 848700;
+
+fn crawl_path(id: i64) -> String {
+    format!("/movie/{id}?language=en-US&append_to_response=release_dates&api_key=k")
+}
+
+#[derive(sqlx::FromRow)]
+struct CrawlRunRow {
+    ids: Option<i64>,
+    upserts: Option<i64>,
+    not_found: Option<i64>,
+    failures: Option<i64>,
+    detail: Option<String>,
+}
+
+/// Poll until a `kind='crawl'` run row exists, then return it.
+async fn wait_crawl_run(app: &AppState) -> CrawlRunRow {
+    let pool = app.daemon.store().pool();
+    for _ in 0..300 {
+        if let Some(r) = sqlx::query_as::<_, CrawlRunRow>(
+            "SELECT ids, upserts, not_found, failures, detail \
+             FROM tmdb_runs WHERE kind = 'crawl' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+        {
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no kind='crawl' run row within timeout");
+}
+
+/// A full start-crawl ends with a correct run row + app_state rollups.
+#[tokio::test]
+async fn start_crawl_records_run_row_and_rollups() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::spawn().await;
+    stub.set("/configuration?api_key=k", vec![resp(200, b"{}")])
+        .await;
+    stub.set(
+        &crawl_path(CRAWL_MOVIE_ID),
+        vec![resp(200, CRAWL_FIXTURE.as_bytes())],
+    )
+    .await;
+    let app = make_app(dir.path(), format!("http://{}", stub.addr)).await;
+
+    seed_rows(app.daemon.store(), d(2026, 11, 15), &[CRAWL_MOVIE_ID]).await;
+    let (st, _) = post(&app, "/api/actions/start-crawl", "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+
+    let run = wait_crawl_run(&app).await;
+    assert_eq!(run.ids, Some(1));
+    assert_eq!(run.upserts, Some(1));
+    assert_eq!(run.not_found, Some(0));
+    assert_eq!(run.failures, Some(0));
+
+    let (movies, fin): (i64, Option<String>) =
+        sqlx::query_as("SELECT movies_ok, crawl_finished_at FROM app_state WHERE id = 1")
+            .fetch_one(&app.daemon.store().pool())
+            .await
+            .unwrap();
+    assert_eq!(movies, 1, "rollup movies_ok reflects the crawl");
+    assert!(fin.is_some(), "rollup crawl_finished_at set");
+}
+
+/// A per-run `limit` caps the number of items planned/fetched.
+#[tokio::test]
+async fn start_crawl_respects_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::spawn().await;
+    stub.set("/configuration?api_key=k", vec![resp(200, b"{}")])
+        .await;
+    for id in [CRAWL_MOVIE_ID, 11, 12] {
+        stub.set(&crawl_path(id), vec![resp(200, CRAWL_FIXTURE.as_bytes())])
+            .await;
+    }
+    let app = make_app(dir.path(), format!("http://{}", stub.addr)).await;
+
+    seed_rows(
+        app.daemon.store(),
+        d(2026, 11, 15),
+        &[CRAWL_MOVIE_ID, 11, 12],
+    )
+    .await;
+    let (st, _) = post(&app, "/api/actions/start-crawl", r#"{"limit": 2}"#).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+
+    let run = wait_crawl_run(&app).await;
+    assert_eq!(run.ids, Some(2), "limit caps the planned list");
+}
+
+/// A bad key (failing /configuration) → no crawl, run row status failed,
+/// rollups unchanged.
+#[tokio::test]
+async fn start_crawl_bad_key_fails_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::spawn().await;
+    stub.set("/configuration?api_key=k", vec![resp(401, b"{}")])
+        .await;
+    let app = make_app(dir.path(), format!("http://{}", stub.addr)).await;
+
+    seed_rows(app.daemon.store(), d(2026, 11, 15), &[CRAWL_MOVIE_ID]).await;
+    let (st, _) = post(&app, "/api/actions/start-crawl", "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+
+    let run = wait_crawl_run(&app).await;
+    let detail: serde_json::Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["status"], "failed");
+    let movies: i64 = sqlx::query_scalar("SELECT movies_ok FROM app_state WHERE id = 1")
+        .fetch_one(&app.daemon.store().pool())
+        .await
+        .unwrap();
+    assert_eq!(movies, 0, "no movies written, rollups unchanged");
+}
+
+/// start-crawl while Paused → 409.
+#[tokio::test]
+async fn start_crawl_409_when_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path(), "http://127.0.0.1:1/p/exports/".into()).await;
+    let (st, _) = post(&app, "/api/actions/pause", "{}").await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = post(&app, "/api/actions/start-crawl", "{}").await;
+    assert_eq!(st, StatusCode::CONFLICT);
 }

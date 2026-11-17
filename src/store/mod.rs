@@ -227,6 +227,11 @@ mod tests {
             host: "0.0.0.0".into(),
             data_dir: dir.to_path_buf(),
             max_seed_records: None,
+            tmdb_rps_limit: 38.0,
+            tmdb_workers: 24,
+            tmdb_retries: 5,
+            tmdb_progress_interval_secs: 10,
+            tmdb_crawl_limit: None,
         }
     }
 

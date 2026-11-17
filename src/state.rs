@@ -1,22 +1,27 @@
-//! Daemon state machine: `Mode { Steady, Seeding, Paused }`.
+//! Daemon state machine: `Mode { Steady, Seeding, Crawl, Paused }`.
 //!
 //! Transitions are the only mutators: each one logs, persists
 //! `app_state.last_mode_change_at` via a writer job, and broadcasts the
 //! new mode. Seeding is single-flight — `begin_seed` is an atomic
 //! Steady→Seeding transition; anything else returns the current mode.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use serde::Serialize;
 
+use crate::crawl::pool::CrawlProgress;
+use crate::crawl::{planner, pool};
+use crate::ratelimit::RateLimiter;
 use crate::seed;
 use crate::seed::acquire::DownloadOpts;
 use crate::seed::stream::{self, IngestReport, SeedStreamError};
 use crate::store::Store;
 use crate::store::writer::{self, WriteJob};
+use crate::tmdb::TmdbClient;
 
 /// Daemon operating mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -26,7 +31,9 @@ pub enum Mode {
     Steady,
     /// A seed run is in progress (single-flight).
     Seeding,
-    /// Operator-paused: no new seed runs are accepted.
+    /// A TMDB crawl is in progress (single-flight). Seed + crawl.
+    Crawl,
+    /// Operator-paused: no new seed/crawl runs are accepted.
     Paused,
 }
 
@@ -35,9 +42,62 @@ impl Mode {
         match self {
             Mode::Steady => "steady",
             Mode::Seeding => "seeding",
+            Mode::Crawl => "crawl",
             Mode::Paused => "paused",
         }
     }
+}
+
+/// Crawl run parameters (from `Config`), used to build the pool + limiter.
+#[derive(Debug, Clone)]
+pub struct CrawlConfig {
+    pub rps: u32,
+    pub workers: usize,
+    pub retries: u32,
+    /// Log-ticker interval; `Duration::ZERO` = off.
+    pub progress_interval: Duration,
+    /// Dev/testing cap on items per run (per-run `limit` takes precedence).
+    pub crawl_limit: Option<u64>,
+}
+
+/// The single source for a completed crawl's run row, logs, and API response.
+#[derive(Debug, Clone, Copy)]
+pub struct CrawlReport {
+    pub ids: i64,
+    pub upserts: i64,
+    pub not_found: i64,
+    pub failures: i64,
+    pub duration_ms: i64,
+    pub aborted: bool,
+}
+
+/// Failure of a full crawl run.
+#[derive(Debug, thiserror::Error)]
+pub enum CrawlRunError {
+    #[error("TMDB key validation failed: {0}")]
+    Key(String),
+    #[error("plan failed: {0}")]
+    Plan(String),
+    #[error("crawl run failed: {0}")]
+    Run(String),
+}
+
+/// Humanize a millisecond duration for log lines: `30s`, `23m 45s`, `3h 4m 21s`.
+/// Second granularity; omits zero units (but keeps `0s` for a sub-second run).
+fn humanize_ms(ms: i64) -> String {
+    let total = (ms / 1000).max(0);
+    let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
+    let mut parts: Vec<String> = Vec::new();
+    if h > 0 {
+        parts.push(format!("{h}h"));
+    }
+    if m > 0 {
+        parts.push(format!("{m}m"));
+    }
+    if s > 0 || parts.is_empty() {
+        parts.push(format!("{s}s"));
+    }
+    parts.join(" ")
 }
 
 /// A completed mode transition, broadcast to subscribers.
@@ -61,16 +121,34 @@ pub struct Daemon {
     events: tokio::sync::broadcast::Sender<ModeEvent>,
     /// Base URL for seed downloads (injectable for tests).
     seed_base: String,
+    /// TMDB client (key validation + the pool's fetches).
+    tmdb: Arc<TmdbClient>,
+    /// The single shared rate limiter (across the pool's workers).
+    limiter: Arc<RateLimiter>,
+    /// Crawl run parameters.
+    crawl: CrawlConfig,
+    /// The in-flight crawl's progress, or `None` when not crawling. Read by the
+    /// UI poll (`/api/status`).
+    current_progress: Arc<RwLock<Option<Arc<CrawlProgress>>>>,
 }
 
 impl Daemon {
-    pub fn new(store: Arc<Store>, seed_base: String) -> Arc<Self> {
+    pub fn new(
+        store: Arc<Store>,
+        seed_base: String,
+        tmdb: Arc<TmdbClient>,
+        crawl: CrawlConfig,
+    ) -> Arc<Self> {
         let (events, _) = tokio::sync::broadcast::channel(16);
         Arc::new(Self {
             store,
             mode: Arc::new(Mutex::new(Mode::Steady)),
             events,
             seed_base,
+            tmdb,
+            limiter: Arc::new(RateLimiter::new(crawl.rps, crawl.workers)),
+            crawl,
+            current_progress: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -80,6 +158,11 @@ impl Daemon {
 
     pub fn mode(&self) -> Mode {
         *self.mode.lock().unwrap()
+    }
+
+    /// The in-flight crawl's progress, or `None` when not crawling.
+    pub fn crawl_progress(&self) -> Option<Arc<CrawlProgress>> {
+        self.current_progress.read().unwrap().clone()
     }
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ModeEvent> {
@@ -108,6 +191,199 @@ impl Daemon {
     /// Seeding→Steady (run finished, success or failure).
     pub async fn end_seed(&self) {
         self.persist(Mode::Steady).await;
+    }
+
+    /// Atomic Steady→Crawl. `Err(current)` if not allowed (single-flight: a
+    /// second `start-crawl` while Crawl, or operator `Paused`).
+    pub async fn begin_crawl(&self) -> Result<(), Mode> {
+        let allowed = {
+            let mut m = self.mode.lock().unwrap();
+            if *m == Mode::Steady {
+                *m = Mode::Crawl;
+                true
+            } else {
+                false
+            }
+        };
+        if !allowed {
+            return Err(self.mode());
+        }
+        self.persist(Mode::Crawl).await;
+        Ok(())
+    }
+
+    /// Crawl→Steady (run finished, success or failure).
+    pub async fn end_crawl(&self) {
+        *self.current_progress.write().unwrap() = None;
+        self.persist(Mode::Steady).await;
+    }
+
+    /// One full TMDB crawl: validate key → plan unfetched ids (popularity,
+    /// `limit`) → run the pool → record the `tmdb_runs` row + `app_state`
+    /// rollups. The caller must have called `begin_crawl` first; this returns
+    /// the daemon to `Steady` on every path. `limit` (per-run) takes
+    /// precedence over the config `crawl_limit`.
+    pub async fn run_crawl(&self, limit: Option<u64>) -> Result<CrawlReport, CrawlRunError> {
+        let started = Timestamp::now();
+        let effective_limit = limit.or(self.crawl.crawl_limit);
+
+        // (1) Fail fast on a bad key — no crawl without a valid key. A failed
+        // key still records a run row (status 'failed').
+        if let Err(e) = self.tmdb.validate_key().await {
+            self.finish_failed(started).await;
+            return Err(CrawlRunError::Key(e.to_string()));
+        }
+
+        // (3) Plan the unfetched ids (popularity-ordered, capped by `limit`).
+        let mut opts = planner::PlanOptions::new();
+        if let Some(n) = effective_limit {
+            opts = opts.with_limit(n as usize);
+        }
+        let plan = match planner::plan(&self.store.pool(), opts).await {
+            Ok(p) => p,
+            Err(e) => {
+                self.finish_failed(started).await;
+                return Err(CrawlRunError::Plan(e.to_string()));
+            }
+        };
+
+        let progress = Arc::new(CrawlProgress::new(plan.total as u64));
+        *self.current_progress.write().unwrap() = Some(progress.clone());
+
+        // Log ticker (time-based, `progress_interval`; off when zero).
+        let ticker = self.spawn_ticker(progress.clone());
+
+        // (4) Run the pool over the id list.
+        let res = pool::run(
+            plan.ids,
+            &self.tmdb,
+            &self.limiter,
+            &self.store.writer_tx(),
+            &progress,
+            &pool::PoolConfig {
+                workers: self.crawl.workers,
+                retries: self.crawl.retries,
+                backoff_base: Duration::from_secs(1),
+            },
+        )
+        .await;
+
+        let aborted = res.is_err();
+        let report = CrawlReport {
+            ids: plan.total as i64,
+            upserts: progress.ok() as i64,
+            not_found: progress.not_found() as i64,
+            failures: progress.failed() as i64,
+            duration_ms: (Timestamp::now() - started).as_millis() as i64,
+            aborted,
+        };
+        let run_err = res.map_err(CrawlRunError::Run);
+
+        // Final progress line + stop the ticker.
+        tracing::info!(
+            done = progress.done(),
+            total = progress.total(),
+            ok = progress.ok(),
+            not_found = progress.not_found(),
+            failed = progress.failed(),
+            rate_limited = progress.rate_limited(),
+            duration = humanize_ms(report.duration_ms),
+            "crawl complete"
+        );
+        ticker.abort();
+
+        // (5) Record the run (always) and the rollups (only on success).
+        let failed = run_err.is_err();
+        self.record_crawl(started, &report, failed).await;
+        self.end_crawl().await;
+
+        run_err.map(|()| report)
+    }
+
+    /// Record a zeroed, failed run row and return to Steady (early-failure
+    /// paths: bad key, plan error).
+    async fn finish_failed(&self, started: Timestamp) {
+        let report = CrawlReport {
+            ids: 0,
+            upserts: 0,
+            not_found: 0,
+            failures: 0,
+            duration_ms: (Timestamp::now() - started).as_millis() as i64,
+            aborted: false,
+        };
+        self.record_crawl(started, &report, true).await;
+        self.end_crawl().await;
+    }
+
+    /// Record a `tmdb_runs` row (always) and, on success, refresh the
+    /// `app_state` rollups (`crawl_started_at`, `crawl_finished_at`,
+    /// `movies_ok`). A failed run leaves the rollups at their last good values.
+    async fn record_crawl(&self, started: Timestamp, report: &CrawlReport, failed: bool) {
+        let status = if failed { "failed" } else { "ok" };
+        let detail = serde_json::json!({
+            "status": status,
+            "rate": self.crawl.rps,
+            "workers": self.crawl.workers,
+            "aborted": report.aborted,
+        })
+        .to_string();
+        let fin = Timestamp::now();
+        let movie_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tmdb_movies")
+            .fetch_one(&self.store.pool())
+            .await
+            .unwrap_or(0);
+        if let Err(e) = sqlx::query(
+            "INSERT INTO tmdb_runs (kind, detail, ids, upserts, not_found, failures, duration_ms, started_at, finished_at) VALUES ('crawl', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(&detail)
+        .bind(report.ids)
+        .bind(report.upserts)
+        .bind(report.not_found)
+        .bind(report.failures)
+        .bind(report.duration_ms)
+        .bind(started.to_string())
+        .bind(fin.to_string())
+        .execute(&self.store.pool())
+        .await
+        {
+            tracing::error!(%e, "failed to record crawl run");
+        }
+        if !failed {
+            match sqlx::query(
+                "UPDATE app_state SET crawl_started_at = ?1, crawl_finished_at = ?2, movies_ok = ?3 WHERE id = 1",
+            )
+            .bind(started.to_string())
+            .bind(fin.to_string())
+            .bind(movie_count)
+            .execute(&self.store.pool())
+            .await
+            {
+                Ok(_) => {}
+                Err(e) => tracing::error!(%e, "failed to update crawl rollups"),
+            }
+        }
+    }
+
+    /// A time-based ticker: sample the progress every `progress_interval` and
+    /// log a line; stops when the run is done. `None` when the interval is 0.
+    fn spawn_ticker(&self, progress: Arc<CrawlProgress>) -> tokio::task::JoinHandle<()> {
+        let interval = self.crawl.progress_interval;
+        let progress2 = progress.clone();
+        tokio::spawn(async move {
+            if interval == Duration::ZERO {
+                return;
+            }
+            let mut t = tokio::time::interval(interval);
+            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            t.tick().await; // first tick is immediate; skip it
+            loop {
+                t.tick().await;
+                if progress2.done() >= progress2.total() {
+                    break;
+                }
+                tracing::info!("{}", pool::progress_line(&progress2));
+            }
+        })
     }
 
     /// Operator pause: no new seed runs are accepted until resume.
@@ -175,6 +451,32 @@ impl Daemon {
                 }
             }
         }
+
+        // Auto-crawl on first startup: after the seed, if the corpus has no
+        // `tmdb_movies` rows yet (empty), run a crawl to completion. An
+        // already-partial corpus does NOT auto-crawl (resume is an explicit
+        // action).
+        let movies: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tmdb_movies")
+            .fetch_one(&self.store.pool())
+            .await
+            .unwrap_or(0);
+        if movies == 0 {
+            tracing::info!("corpus empty — auto-crawl starting");
+            if self.begin_crawl().await.is_ok() {
+                match self.run_crawl(None).await {
+                    Ok(r) => tracing::info!(
+                        ids = r.ids,
+                        upserts = r.upserts,
+                        not_found = r.not_found,
+                        failures = r.failures,
+                        "auto-crawl complete"
+                    ),
+                    Err(e) => tracing::error!(%e, "auto-crawl failed"),
+                }
+            }
+        } else {
+            tracing::info!(movies, "corpus present — no auto-crawl");
+        }
     }
 
     async fn record_fail(&self, started: Timestamp, detail: &str) {
@@ -202,5 +504,21 @@ impl Daemon {
         *self.mode.lock().unwrap() = mode;
         tracing::info!(mode = mode.as_str(), "mode change");
         let _ = self.events.send(ModeEvent { mode, at });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::humanize_ms;
+
+    #[test]
+    fn humanize_ms_formats() {
+        assert_eq!(humanize_ms(0), "0s");
+        assert_eq!(humanize_ms(30_000), "30s");
+        assert_eq!(humanize_ms(1_485_000), "24m 45s");
+        assert_eq!(humanize_ms(600_000), "10m");
+        assert_eq!(humanize_ms(11_061_000), "3h 4m 21s");
+        assert_eq!(humanize_ms(3_600_000), "1h");
+        assert_eq!(humanize_ms(3_661_000), "1h 1m 1s");
     }
 }

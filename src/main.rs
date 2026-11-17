@@ -2,8 +2,10 @@ mod cli;
 
 use std::sync::Arc;
 
+use std::time::Duration;
+
 use clap::Parser;
-use filmfest::{config, log, seed, shutdown, state, store, web};
+use filmfest::{config, log, seed, shutdown, state, store, tmdb, web};
 
 #[tokio::main]
 async fn main() {
@@ -53,8 +55,22 @@ async fn main() {
         "store ready"
     );
 
-    // state machine + auto-seed on first startup (seed_date IS NULL).
-    let daemon = state::Daemon::new(Arc::new(store), seed::SEED_BASE_URL.to_string());
+    // state machine + TMDB client + crawl config; auto-seed/auto-crawl on
+    // first startup (seed_date IS NULL, then empty corpus).
+    let tmdb = Arc::new(tmdb::TmdbClient::new(&cfg.tmdb_api_key));
+    let crawl = state::CrawlConfig {
+        rps: cfg.tmdb_rps_limit as u32,
+        workers: cfg.tmdb_workers,
+        retries: cfg.tmdb_retries,
+        progress_interval: Duration::from_secs(cfg.tmdb_progress_interval_secs),
+        crawl_limit: cfg.tmdb_crawl_limit,
+    };
+    let daemon = state::Daemon::new(
+        Arc::new(store),
+        seed::SEED_BASE_URL.to_string(),
+        tmdb,
+        crawl,
+    );
     let state = web::AppState::new(daemon.clone(), ring, Arc::new(cfg));
     let daemon = state.daemon.clone();
     tokio::spawn(daemon.startup());

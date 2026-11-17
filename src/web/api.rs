@@ -4,6 +4,7 @@ use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json as JsonResponse, Response};
+use jiff::Timestamp;
 use jiff::civil::Date;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -70,7 +71,30 @@ pub(crate) async fn status(State(s): State<AppState>) -> JsonResponse<Value> {
         "corpus": corpus,
         "last_runs": runs,
         "progress": progress.map(|p| json!({ "phase": p.phase, "done": p.done, "total": p.total })),
+        "crawl": crawl_block(&s).await,
     }))
+}
+
+/// The live crawl progress block for `/api/status` (null when not crawling):
+/// `done/total`, rate, eta, and the ok/not_found/failed tallies.
+async fn crawl_block(s: &AppState) -> Value {
+    let Some(p) = s.daemon.crawl_progress() else {
+        return Value::Null;
+    };
+    let done = p.done();
+    let total = p.total();
+    let elapsed = ((Timestamp::now() - p.started_at()).as_millis() as f64 / 1000.0).max(1e-9);
+    let rate = done as f64 / elapsed;
+    let eta = if rate > 0.0 {
+        (total - done) as f64 / rate
+    } else {
+        0.0
+    };
+    json!({
+        "done": done, "total": total, "rate": rate, "eta": eta,
+        "failures": p.failed(), "not_found": p.not_found(), "ok": p.ok(),
+        "rate_limited": p.rate_limited(),
+    })
 }
 
 #[derive(sqlx::FromRow)]
@@ -295,6 +319,49 @@ pub(crate) async fn force_seed(
 #[derive(Deserialize)]
 pub(crate) struct ForceSeedBody {
     date: Option<String>,
+}
+
+/// `POST /api/actions/start-crawl` — body `{ "limit": N? }`. Starts a TMDB
+/// crawl of the unfetched ids (popularity-ordered). 202 + accepted; 409 while
+/// Crawl (single-flight) or Paused. The per-run `limit` caps items fetched and
+/// overrides the config `FILMFEST_TMDB_CRAWL_LIMIT` when present.
+pub(crate) async fn start_crawl(
+    State(s): State<AppState>,
+    Json(body): Json<StartCrawlBody>,
+) -> Result<Response, ApiError> {
+    s.daemon.begin_crawl().await.map_err(|mode| {
+        json_err(
+            StatusCode::CONFLICT,
+            json!({
+                "error": format!("cannot start a crawl while {}", mode.as_str()),
+                "state": mode.as_str(),
+            }),
+        )
+    })?;
+
+    let daemon = s.daemon.clone();
+    let limit = body.limit;
+    tokio::spawn(async move {
+        match daemon.run_crawl(limit).await {
+            Ok(r) => tracing::info!(
+                ids = r.ids,
+                upserts = r.upserts,
+                not_found = r.not_found,
+                failures = r.failures,
+                "start-crawl complete"
+            ),
+            Err(e) => tracing::error!(%e, "start-crawl failed"),
+        }
+    });
+
+    let mut r = JsonResponse(json!({ "state": "crawl", "limit": limit })).into_response();
+    *r.status_mut() = StatusCode::ACCEPTED;
+    Ok(r)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct StartCrawlBody {
+    limit: Option<u64>,
 }
 
 pub(crate) async fn pause(State(s): State<AppState>) -> JsonResponse<Value> {

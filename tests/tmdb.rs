@@ -13,8 +13,8 @@ use std::time::Duration;
 /// `append_to_response=release_dates` — 44 countries, 94 type-1 rows.
 const FIXTURE: &str = include_str!("fixtures/minotaur_848700.json");
 /// Exact path the client requests (query order is preserved by reqwest).
-const MOVIE_PATH: &str = "/movie/848700?language=en-US&append_to_response=release_dates";
-const CONFIG_PATH: &str = "/configuration";
+const MOVIE_PATH: &str = "/movie/848700?language=en-US&append_to_response=release_dates&api_key=k";
+const CONFIG_PATH: &str = "/configuration?api_key=k";
 
 #[tokio::test]
 async fn parse_minotaur_fixture_to_flat_columns() {

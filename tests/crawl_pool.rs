@@ -34,6 +34,11 @@ fn test_cfg(dir: &std::path::Path) -> Config {
         host: "0.0.0.0".into(),
         data_dir: dir.to_path_buf(),
         max_seed_records: None,
+        tmdb_rps_limit: 100.0,
+        tmdb_workers: 4,
+        tmdb_retries: 1,
+        tmdb_progress_interval_secs: 0,
+        tmdb_crawl_limit: None,
     }
 }
 
@@ -42,7 +47,7 @@ async fn store_in(dir: &std::path::Path) -> Store {
 }
 
 fn path_for(id: i64) -> String {
-    format!("/movie/{id}?language=en-US&append_to_response=release_dates")
+    format!("/movie/{id}?language=en-US&append_to_response=release_dates&api_key=k")
 }
 
 /// Fast test config: high concurrency, tiny backoff so retries don't slow tests.
@@ -220,6 +225,7 @@ async fn fetch_429_honors_retry_after() {
     );
     assert_eq!(movie_count(&s, MOVIE_ID).await, 1, "fetched after the 429");
     assert_eq!(progress.ok(), 1);
+    assert_eq!(progress.rate_limited(), 1, "one 429 observed");
     s.close().await.unwrap();
 }
 
@@ -267,4 +273,18 @@ async fn backpressure_bounded_queue_no_loss() {
     assert_eq!(n, 200, "no upserts lost under backpressure");
     assert_eq!(progress.ok(), 200);
     s.close().await.unwrap();
+}
+
+/// The progress log line format (done/total, pct, rate, eta, tallies).
+#[tokio::test]
+async fn progress_line_format() {
+    let p = CrawlProgress::new(10);
+    let line = pool::progress_line(&p);
+    assert!(line.starts_with("crawl in progress: 0/10 (0%)"), "{line}");
+    assert!(line.contains("rate="), "{line}");
+    assert!(line.contains("eta="), "{line}");
+    assert!(
+        line.contains("ok=0 not_found=0 failed=0 rate_limited=0"),
+        "{line}"
+    );
 }

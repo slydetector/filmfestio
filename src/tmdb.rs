@@ -5,8 +5,8 @@
 //!
 //! Every movie call is `GET /movie/{id}?language=en-US&append_to_response=
 //! release_dates` — one request returns the full detail object *plus*
-//! `release_dates`. Auth is `Authorization: Bearer <key>` on every call; the
-//! key is never persisted.
+//! `release_dates`. Auth is the v3 `?api_key=<key>` query param on every call;
+//! the key is never persisted.
 
 use std::time::Duration;
 
@@ -103,6 +103,7 @@ pub struct MoviePayload {
 pub struct TmdbClient {
     http: reqwest::Client,
     base: String,
+    api_key: String,
 }
 
 impl TmdbClient {
@@ -113,30 +114,23 @@ impl TmdbClient {
 
     /// Client with an explicit base URL (tests point this at a stub).
     pub fn with_base(base: &str, api_key: &str) -> Self {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            reqwest::header::AUTHORIZATION,
-            format!("Bearer {api_key}")
-                .parse()
-                .expect("authorization header"),
-        );
         let http = reqwest::Client::builder()
             // 30 s bounds a single stalled request, not the whole crawl.
             .timeout(Duration::from_secs(30))
-            .default_headers(headers)
             .build()
             .expect("client builder");
         Self {
             http,
             base: base.trim_end_matches('/').to_string(),
+            api_key: api_key.to_string(),
         }
     }
 
     /// One movie: detail + release_dates in a single call.
     pub async fn movie(&self, id: i64) -> Result<MoviePayload, TmdbError> {
         let url = format!(
-            "{}/movie/{id}?language=en-US&append_to_response=release_dates",
-            self.base
+            "{}/movie/{id}?language=en-US&append_to_response=release_dates&api_key={}",
+            self.base, self.api_key
         );
         let resp = self
             .http
@@ -152,7 +146,10 @@ impl TmdbClient {
     pub async fn validate_key(&self) -> Result<(), TmdbError> {
         let resp = self
             .http
-            .get(format!("{}/configuration", self.base))
+            .get(format!(
+                "{}/configuration?api_key={}",
+                self.base, self.api_key
+            ))
             .send()
             .await
             .map_err(|e| TmdbError::Network(e.to_string()))?;

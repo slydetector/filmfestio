@@ -362,8 +362,10 @@ complete.
 **Design**
 
 - *Config* — add `FILMFEST_TMDB_RPS_LIMIT` (38), `FILMFEST_TMDB_WORKERS` (24),
-  `FILMFEST_TMDB_RETRIES` (5), `FILMFEST_TMDB_PROGRESS_INTERVAL_SECS` (10; `0` = off).
-  `TMDB_API_KEY` already required (M1 config).
+  `FILMFEST_TMDB_RETRIES` (5), `FILMFEST_TMDB_PROGRESS_INTERVAL_SECS` (10; `0` = off),
+  and `FILMFEST_TMDB_CRAWL_LIMIT` (unset = all) — a dev/testing cap on items
+  crawled per run. A per-run `limit` (from the `start-crawl` action) takes
+  precedence when present. `TMDB_API_KEY` already required (M1 config).
 - *Orchestration* — `crawl(store, client, key, cfg, requested, limit)
   -> CrawlReport`: (1) `validate_key` (I1) — fail fast, no crawl on a bad
   key; (2) ensure the M1 seed is loaded (reuse the existing seed
