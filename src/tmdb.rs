@@ -1,7 +1,7 @@
-//! TMDB API client (M2 I1): one request per movie, a typed parse of the
+//! TMDB API client (M2): one request per movie, a typed parse of the
 //! `detail` + `release_dates` object into a flat write payload, status-based
 //! error classification, and up-front key validation. No crawl logic — that
-//! lives in `src/crawl` (I5).
+//! lives in `src/crawl`.
 //!
 //! Every movie call is `GET /movie/{id}?language=en-US&append_to_response=
 //! release_dates` — one request returns the full detail object *plus*
@@ -13,10 +13,10 @@ use std::time::Duration;
 use serde::Deserialize;
 use thiserror::Error;
 
-/// Production TMDB v3 API base (09 I1).
+/// Production TMDB v3 API base.
 pub const API_BASE: &str = "https://api.themoviedb.org/3";
 
-/// Classification of a TMDB call's outcome (09 I1). The crawl pool (I5) acts
+/// Classification of a TMDB call's outcome. The crawl pool acts
 /// on the variant: `NotFound` → tombstone, `Auth` → abort the run,
 /// `RateLimited` → honor `retry_after` (else backoff), `Server`/`Network` →
 /// backoff, `BadBody` → a `failed` row.
@@ -58,7 +58,7 @@ pub struct ReleaseRow {
 }
 
 /// Denormalized `tmdb_movies` columns produced by a successful fetch. The
-/// writer (I4) adds `present_in_seed`, `fetch_status`, `fetch_attempts`, and
+/// writer adds `present_in_seed`, `fetch_status`, `fetch_attempts`, and
 /// `last_fetched_at`. Nullable columns are `Option`; the NOT-NULL lists are
 /// comma-joined `name` strings (deterministic — as returned).
 #[derive(Debug, Clone, PartialEq)]
@@ -131,7 +131,7 @@ impl TmdbClient {
         }
     }
 
-    /// One movie: detail + release_dates in a single call (09 I1).
+    /// One movie: detail + release_dates in a single call.
     pub async fn movie(&self, id: i64) -> Result<MoviePayload, TmdbError> {
         let url = format!(
             "{}/movie/{id}?language=en-US&append_to_response=release_dates",
@@ -146,7 +146,7 @@ impl TmdbClient {
         classify(resp, id).await
     }
 
-    /// Validate the API key with one cheap call (09 I1.4). 200 → Ok;
+    /// Validate the API key with one cheap call. 200 → Ok;
     /// 401/403 → [`TmdbError::Auth`].
     pub async fn validate_key(&self) -> Result<(), TmdbError> {
         let resp = self
@@ -190,7 +190,7 @@ async fn classify(resp: reqwest::Response, id: i64) -> Result<MoviePayload, Tmdb
 
 /// Read the server's advised wait from a 429: the `Retry-After` header
 /// (seconds, or an HTTP-date) then the body's `retry_after` (seconds). Capped
-/// at 60 s so one odd value can't stall a worker for minutes (09 I5).
+/// at 60 s so one odd value can't stall a worker for minutes.
 async fn parse_retry_after(resp: reqwest::Response) -> Option<Duration> {
     const CAP: Duration = Duration::from_secs(60);
     // Seconds header ("Retry-After: 10"). The HTTP-date form is rare; a
@@ -212,7 +212,7 @@ async fn parse_retry_after(resp: reqwest::Response) -> Option<Duration> {
 }
 
 /// Parse a TMDB movie response body (detail + release_dates) into a flat
-/// write payload. Pure — no HTTP — so it is fixture-testable (09 I1.1/I1.2).
+/// write payload. Pure — no HTTP — so it is fixture-testable.
 pub fn parse_movie(body: &str) -> Result<MoviePayload, TmdbError> {
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|e| TmdbError::BadBody(e.to_string()))?;

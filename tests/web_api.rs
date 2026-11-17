@@ -1,4 +1,4 @@
-//! I5: web surface — healthz probe (200/503), status payload shape,
+//! Web surface — healthz probe (200/503), status payload shape,
 //! runs/log endpoints, force-seed actions (202/400/409), pause/resume,
 //! embedded UI + manifest.
 
@@ -98,7 +98,7 @@ async fn healthz_reports_state_and_db() {
 
 #[tokio::test]
 async fn healthz_503_when_pool_unreachable() {
-    // I5.1: inject a pool failure (closed pool), not an unlinked DB file.
+    // Inject a pool failure (closed pool), not an unlinked DB file.
     let dir = tempfile::tempdir().unwrap();
     let app = make_app(dir.path(), "http://127.0.0.1:1/p/exports/".into()).await;
     app.daemon.store().close().await.unwrap();
@@ -109,7 +109,7 @@ async fn healthz_503_when_pool_unreachable() {
 
 #[tokio::test]
 async fn status_payload_shape() {
-    // I5.2: every documented field present with the documented type,
+    // Every documented field present with the documented type,
     // after a real ingest.
     let dir = tempfile::tempdir().unwrap();
     let app = make_app(dir.path(), "http://127.0.0.1:1/p/exports/".into()).await;

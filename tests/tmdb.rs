@@ -1,4 +1,4 @@
-//! TMDB client (09 M2 I1): fixture parse of detail + release_dates,
+//! TMDB client: fixture parse of detail + release_dates,
 //! status-based error classification against the local stub, key
 //! validation, and `Retry-After` extraction on 429. No network in cargo
 //! test.

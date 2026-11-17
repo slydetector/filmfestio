@@ -1,7 +1,7 @@
 //! Single writer task: all DB writes go through one tokio task. Jobs
 //! arrive over an mpsc; each job runs as async sqlx work (transactions
 //! via `pool.begin()`). Results flow back over a oneshot; progress is
-//! broadcast for the UI (I5).
+//! broadcast for the UI.
 
 use jiff::Timestamp;
 use sqlx::sqlite::{SqliteArguments, SqlitePool};
@@ -20,7 +20,7 @@ pub struct SeedRow {
     pub popularity: f64,
 }
 
-/// Progress snapshot for the UI (I5).
+/// Progress snapshot for the UI.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Progress {
     pub done: u64,
@@ -46,7 +46,7 @@ pub enum WriteJob {
         row_count: u64,
         run_started: Timestamp,
         /// Full detail JSON (`{status, tried_dates, attempts, malformed,
-        /// samples}`) — built by the ingest pipeline (I4).
+        /// samples}`) — built by the ingest pipeline.
         detail: String,
         reply: oneshot::Sender<Result<DiffResult, String>>,
     },

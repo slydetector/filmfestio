@@ -23,7 +23,7 @@ pub const RING_SIZE: usize = 1000;
 
 pub type Ring = Arc<Mutex<VecDeque<String>>>;
 
-// Used from I5 (`/api/log`); unused in I1.
+// Used by the log endpoint (`/api/log`); unused until then.
 #[allow(dead_code)]
 pub fn ring(ring: &Ring, n: usize) -> Vec<String> {
     let r = ring.lock().unwrap();

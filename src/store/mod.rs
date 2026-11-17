@@ -65,7 +65,7 @@ pub struct Store {
     /// the flock. Never read — that's the point.
     #[allow(dead_code)]
     lock: File,
-    /// I5 subscribes for the progress UI; unused until then.
+    /// The progress UI subscribes to this; unused until then.
     #[allow(dead_code)]
     pub progress_tx: broadcast::Sender<Progress>,
     writer_tx: Mutex<Option<mpsc::Sender<WriteJob>>>,
@@ -81,7 +81,7 @@ impl std::fmt::Debug for Store {
 }
 
 impl Store {
-    /// I2 init sequence: lock → pool → migrations → schema gate → writer.
+    /// Init sequence: lock → pool → migrations → schema gate → writer.
     pub async fn init(cfg: &Config, max_seed_records: Option<u64>) -> Result<Self, StoreError> {
         fs::create_dir_all(&cfg.data_dir).map_err(|e| StoreError::Open(e.to_string()))?;
         let db_path = cfg.data_dir.join("filmfest.db");
@@ -164,13 +164,13 @@ impl Store {
         self.max_seed_records
     }
 
-    /// Clone of the pool (cheap — Arc inside). I5 handlers + I3 jobs.
+    /// Clone of the pool (cheap — Arc inside). Web handlers + seed jobs.
     #[allow(dead_code)]
     pub fn pool(&self) -> SqlitePool {
         self.pool.clone()
     }
 
-    /// A clone of the job sender (short-lived, per job). I3 seeds it.
+    /// A clone of the job sender (short-lived, per job). The seed pipeline uses it.
     #[allow(dead_code)]
     pub fn writer_tx(&self) -> mpsc::Sender<WriteJob> {
         self.writer_tx
@@ -181,7 +181,7 @@ impl Store {
             .clone()
     }
 
-    /// I5 progress UI.
+    /// Progress UI.
     #[allow(dead_code)]
     pub fn progress_subscriber(&self) -> broadcast::Receiver<Progress> {
         self.progress_tx.subscribe()

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 #[derive(Debug)]
 pub struct Config {
-    // Used from I3 (TMDB client); unused in I1.
+    // Used by the TMDB client; unused by the skeleton.
     #[allow(dead_code)]
     pub tmdb_api_key: String,
     pub port: u16,

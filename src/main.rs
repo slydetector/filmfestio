@@ -35,7 +35,7 @@ async fn main() {
         "config resolved (env vars; CLI flags override)"
     );
 
-    // I2: lock + pool + migrations + schema gate + writer.
+    // lock + pool + migrations + schema gate + writer.
     let store = match store::Store::init(&cfg, cfg.max_seed_records).await {
         Ok(s) => s,
         Err(e) => {
@@ -53,7 +53,7 @@ async fn main() {
         "store ready"
     );
 
-    // I5: state machine + auto-seed on first startup (seed_date IS NULL).
+    // state machine + auto-seed on first startup (seed_date IS NULL).
     let daemon = state::Daemon::new(Arc::new(store), seed::SEED_BASE_URL.to_string());
     let state = web::AppState::new(daemon.clone(), ring, Arc::new(cfg));
     let daemon = state.daemon.clone();

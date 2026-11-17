@@ -1,4 +1,4 @@
-//! Daemon state machine (I5): `Mode { Steady, Seeding, Paused }`.
+//! Daemon state machine: `Mode { Steady, Seeding, Paused }`.
 //!
 //! Transitions are the only mutators: each one logs, persists
 //! `app_state.last_mode_change_at` via a writer job, and broadcasts the

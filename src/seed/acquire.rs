@@ -12,7 +12,7 @@ use jiff::civil::Date;
 use thiserror::Error;
 
 /// Per-date retry schedule. Production: 5s/15s/45s + ≤500ms jitter
-/// (08_m1_increments I3). Tests inject zeros — no wall-clock in cargo test.
+/// Tests inject zeros — no wall-clock in cargo test.
 #[derive(Debug, Clone)]
 pub struct DownloadOpts {
     /// Delay before retry i (0-based). Fewer entries = fewer retries.
@@ -22,7 +22,7 @@ pub struct DownloadOpts {
 }
 
 impl DownloadOpts {
-    /// Production values (08 I3).
+    /// Production values.
     pub fn production() -> Self {
         Self {
             backoff: vec![
@@ -80,7 +80,7 @@ pub struct AcquireError {
     pub tried: Vec<DateOutcome>,
 }
 
-/// reqwest client with the production 60 s timeout (08 I3). The timeout
+/// reqwest client with the production 60 s timeout. The timeout
 /// bounds a single stalled read, not the whole (large) download.
 pub fn client() -> reqwest::Client {
     reqwest::Client::builder()

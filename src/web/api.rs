@@ -14,7 +14,7 @@ use crate::log::{self, RING_SIZE};
 
 use super::AppState;
 
-/// `SELECT 1` probe on the read pool (I5.1: 503 when it fails).
+/// `SELECT 1` probe on the read pool (503 when it fails).
 pub async fn db_probe(pool: &SqlitePool) -> bool {
     sqlx::query_scalar::<_, i64>("SELECT 1")
         .fetch_one(pool)

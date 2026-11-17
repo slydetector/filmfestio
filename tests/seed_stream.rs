@@ -1,4 +1,4 @@
-//! I4 → streaming: the full ingest (`stream::run`) end-to-end against the
+//! Streaming: the full ingest (`stream::run`) end-to-end against the
 //! local stub — deletion, app_state recording, idempotent re-run, date
 //! fallback visibility, malformed tolerance, failed-run recording, retry
 //! recording, and truncated-stream failure.
