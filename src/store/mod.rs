@@ -349,7 +349,7 @@ mod tests {
         // Pre-existing movies: 1, 2, 3.
         for id in 1..=3i64 {
             sqlx::query(
-                "INSERT INTO tmdb_movies (id, title, details_json, fetch_status, present_in_seed) VALUES (?1, ?2, '{}', 'not_fetched', 1)",
+                "INSERT INTO tmdb_movies (id, title, details_json, updated_at, updated_by) VALUES (?1, ?2, '{}', '2026-01-01T00:00:00Z', 'crawl')",
             )
             .bind(id)
             .bind(format!("T{id}"))

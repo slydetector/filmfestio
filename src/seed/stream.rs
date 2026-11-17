@@ -169,8 +169,8 @@ pub async fn run(
         .map_err(|e| SeedStreamError::Channel(e.to_string()))?
         .map_err(SeedStreamError::Writer)?;
 
-    // Apply the diff (flip present_in_seed, delete vanished, app_state +
-    // tmdb_runs row) — the commit that makes this seed authoritative.
+    // Apply the diff (delete vanished, app_state + tmdb_runs row) — the
+    // commit that makes this seed authoritative.
     let detail = serde_json::to_string(&OkDetail {
         status: "ok",
         tried_dates,

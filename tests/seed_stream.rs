@@ -68,8 +68,8 @@ async fn run_seed(
 async fn preseed_movies(s: &Store, ids: &[i64], with_releases_for: Option<i64>) {
     for id in ids {
         sqlx::query(
-            "INSERT INTO tmdb_movies (id, title, details_json, fetch_status, present_in_seed)
-             VALUES (?1, ?2, '{}', 'not_fetched', 1)",
+            "INSERT INTO tmdb_movies (id, title, details_json, updated_at, updated_by)
+             VALUES (?1, ?2, '{}', '2026-01-01T00:00:00Z', 'crawl')",
         )
         .bind(*id)
         .bind(format!("T{id}"))

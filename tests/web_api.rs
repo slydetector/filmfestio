@@ -136,8 +136,7 @@ async fn status_payload_shape() {
 
     let corpus = &v["corpus"];
     assert_eq!(corpus["movies_ok"], 0);
-    assert_eq!(corpus["movies_not_found"], 0);
-    assert_eq!(corpus["failures"], 0);
+    assert_eq!(corpus["unfetched"], 3);
     assert_eq!(corpus["seed_ids"], 3);
     assert!(corpus["db_size_bytes"].as_u64().unwrap() > 0);
 

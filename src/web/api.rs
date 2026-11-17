@@ -117,10 +117,8 @@ impl AppSeedState {
 
 #[derive(sqlx::FromRow)]
 struct CorpusCounts {
-    failures: i64,
     seed_ids: i64,
     movies_ok: i64,
-    movies_not_found: i64,
 }
 
 impl CorpusCounts {
@@ -128,10 +126,8 @@ impl CorpusCounts {
         sqlx::query_as(
             r#"
             SELECT
-                (SELECT COUNT(*) FROM tmdb_fetch_failures) AS failures,
                 (SELECT COUNT(*) FROM tmdb_seed_ids) AS seed_ids,
-                (SELECT movies_ok FROM app_state WHERE id = 1) AS movies_ok,
-                (SELECT movies_not_found FROM app_state WHERE id = 1) AS movies_not_found
+                (SELECT movies_ok FROM app_state WHERE id = 1) AS movies_ok
             "#,
         )
         .fetch_one(pool)
@@ -153,15 +149,14 @@ async fn corpus_block(s: &AppState) -> Value {
     match CorpusCounts::find(&pool).await {
         Ok(c) => json!({
             "movies_ok": c.movies_ok,
-            "movies_not_found": c.movies_not_found,
-            "failures": c.failures,
+            "unfetched": c.seed_ids - c.movies_ok,
             "seed_ids": c.seed_ids,
             "db_size_bytes": db_size,
         }),
         Err(e) => {
             tracing::error!(%e, "status: corpus counts failed");
             json!({
-                "movies_ok": 0, "movies_not_found": 0, "failures": 0, "seed_ids": 0,
+                "movies_ok": 0, "unfetched": 0, "seed_ids": 0,
                 "db_size_bytes": db_size
             })
         }

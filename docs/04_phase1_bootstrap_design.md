@@ -183,8 +183,7 @@ call is needed.
 2. `200` → parse (serde): detail object + `release_dates`. Serialize the
    flattened rows (section 7) and push to the writer queue.
 3. `404` → **not an error**: the id existed in the seed but the movie is
-   gone (race with TMDB deletion). Upsert a tombstone row
-   (`fetch_status='not_found'`, `details_json='{}'`, denormalized cols NULL).
+   gone (race with TMDB deletion). Writes no row (the id stays unfetched).
    No retry.
 4. `429` / `5xx` → exponential backoff per worker: 1s, 2s, 4s, 8s, 16s
    (capped, +25% jitter), up to `--retries` (default 5). A 429 also nudges
@@ -251,7 +250,6 @@ CREATE TABLE app_state (
   crawl_started_at        TEXT,
   crawl_finished_at       TEXT,
   movies_ok               INTEGER NOT NULL DEFAULT 0,
-  movies_not_found        INTEGER NOT NULL DEFAULT 0,
   -- CDC (P2 §4, §7)
   cdc_cursor              TEXT,                         -- last fully-processed day
   cdc_last_run_at         TEXT,
@@ -288,7 +286,7 @@ CREATE TABLE tmdb_movies (
   homepage             TEXT,
   poster_path          TEXT,
   backdrop_path        TEXT,
-  details_json         TEXT NOT NULL,            -- full detail object ({} for tombstones)
+  details_json         TEXT NOT NULL,            -- full TMDB detail object
   present_in_seed      INTEGER NOT NULL DEFAULT 0,
   fetch_status         TEXT NOT NULL,            -- 'ok' | 'not_found' | 'failed'
   fetch_attempts       INTEGER NOT NULL DEFAULT 0,

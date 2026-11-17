@@ -190,11 +190,11 @@ async fn load_seed_stream(
     Ok(done)
 }
 
-/// Three independent transactions (crash at any point → re-run is
+/// Two independent transactions (crash at any point → re-run is
 /// idempotent):
-/// A: present_in_seed flip both directions
-/// B: DELETE vanished movies (sample ≤100 ids collected before delete)
-/// C: app_state seed columns + tmdb_runs row (kind='seed')
+/// A: DELETE vanished movies (ids no longer in the seed; sample ≤100
+///    collected before the delete)
+/// B: app_state seed columns + tmdb_runs row (kind='seed')
 async fn apply_seed_diff(
     pool: &SqlitePool,
     seed_date: &str,
@@ -203,42 +203,28 @@ async fn apply_seed_diff(
     run_started: Timestamp,
     detail: &str,
 ) -> Result<DiffResult, String> {
-    // tx A: flip both directions.
-    {
-        let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE tmdb_movies SET present_in_seed = 0;")
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        sqlx::query(
-            "UPDATE tmdb_movies SET present_in_seed = 1
-             WHERE id IN (SELECT id FROM tmdb_seed_ids);",
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
-    }
-
-    // tx B: collect the deletion sample BEFORE deleting, then delete.
+    // tx A: collect the deletion sample BEFORE deleting, then delete.
     let (deletions, deleted_sample): (u64, Vec<i64>) = {
         let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-        let sample: Vec<i64> =
-            sqlx::query_scalar("SELECT id FROM tmdb_movies WHERE present_in_seed = 0 LIMIT 100")
-                .fetch_all(&mut *tx)
+        let sample: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM tmdb_movies
+             WHERE id NOT IN (SELECT id FROM tmdb_seed_ids) LIMIT 100",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let res =
+            sqlx::query("DELETE FROM tmdb_movies WHERE id NOT IN (SELECT id FROM tmdb_seed_ids)")
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
-        let res = sqlx::query("DELETE FROM tmdb_movies WHERE present_in_seed = 0")
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
         let deletions = res.rows_affected();
         tx.commit().await.map_err(|e| e.to_string())?;
         tracing::info!(deletions, "vanished movies deleted");
         (deletions, sample)
     };
 
-    // tx C: app_state seed columns + tmdb_runs row.
+    // tx B: app_state seed columns + tmdb_runs row.
     {
         let now = Timestamp::now();
         let duration_ms = (now - run_started).abs().as_millis_f64() as i64;

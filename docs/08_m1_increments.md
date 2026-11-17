@@ -376,7 +376,7 @@ and the embedded UI renders it. M1 complete.
     pool; 503 if the DB is unreachable). *(M1.2)*
   - `GET /api/status` → one JSON: `state`, `daemon_started_at`, `uptime_s`,
     `seed { date, file, row_count, ingested_at }`,
-    `corpus { movies_ok, movies_not_found, failures, seed_ids, db_size_bytes }`,
+    `corpus { movies_ok, unfetched, seed_ids, db_size_bytes }`,
     `last_runs` (10, from `tmdb_runs`), `progress` (when Seeding: phase/done/
     total from the writer's broadcast). *(M1.11)*
   - `GET /api/runs?limit=`, `GET /api/log?lines=` (ring buffer tail).

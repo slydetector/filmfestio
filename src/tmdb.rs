@@ -17,13 +17,14 @@ use thiserror::Error;
 pub const API_BASE: &str = "https://api.themoviedb.org/3";
 
 /// Classification of a TMDB call's outcome. The crawl pool acts
-/// on the variant: `NotFound` → tombstone, `Auth` → abort the run,
-/// `RateLimited` → honor `retry_after` (else backoff), `Server`/`Network` →
-/// backoff, `BadBody` → a `failed` row.
+/// on the variant: `NotFound` → no write (stays unfetched), `Auth` → abort
+/// the run, `RateLimited` → honor `retry_after` (else backoff),
+/// `Server`/`Network` → backoff, `BadBody` → no write (stays unfetched).
 #[derive(Debug, Error)]
 pub enum TmdbError {
     /// 404 — the id was in the seed but the movie is gone (race with TMDB
-    /// deletion). Not an error; the pool writes a tombstone, no retry.
+    /// deletion). Not an error; the pool writes nothing (the id stays
+    /// unfetched), no retry.
     #[error("movie {id} not found")]
     NotFound { id: i64 },
     /// 401/403 — bad (or revoked) API key. Fail fast, abort the run.
@@ -58,9 +59,9 @@ pub struct ReleaseRow {
 }
 
 /// Denormalized `tmdb_movies` columns produced by a successful fetch. The
-/// writer adds `present_in_seed`, `fetch_status`, `fetch_attempts`, and
-/// `last_fetched_at`. Nullable columns are `Option`; the NOT-NULL lists are
-/// comma-joined `name` strings (deterministic — as returned).
+/// writer adds `updated_at` + `updated_by`. Nullable columns are `Option`;
+/// the NOT-NULL lists are comma-joined `name` strings (deterministic — as
+/// returned).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MovieCols {
     pub id: i64,

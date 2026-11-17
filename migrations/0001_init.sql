@@ -22,8 +22,7 @@ CREATE TABLE app_state (
   -- crawl rollups (refreshed at crawl end)
   crawl_started_at        TEXT,
   crawl_finished_at       TEXT,
-  movies_ok               INTEGER NOT NULL DEFAULT 0,
-  movies_not_found        INTEGER NOT NULL DEFAULT 0,
+  movies_ok               INTEGER NOT NULL DEFAULT 0,  -- corpus size (rows in tmdb_movies)
   -- CDC (P2 §4, §7)
   cdc_cursor              TEXT,
   cdc_last_run_at         TEXT,
@@ -60,14 +59,11 @@ CREATE TABLE tmdb_movies (
   homepage             TEXT,
   poster_path          TEXT,
   backdrop_path        TEXT,
-  details_json         TEXT NOT NULL,
-  present_in_seed      INTEGER NOT NULL DEFAULT 0,
-  fetch_status         TEXT NOT NULL,
-  fetch_attempts       INTEGER NOT NULL DEFAULT 0,
-  last_fetched_at      TEXT
+  details_json         TEXT NOT NULL,            -- full TMDB detail object
+  updated_at           TEXT NOT NULL,            -- last settled fetch (ISO-8601 UTC)
+  updated_by           TEXT NOT NULL CHECK (updated_by IN ('crawl','cdc'))
 );
-CREATE INDEX idx_tmdb_movies_present ON tmdb_movies(present_in_seed);
-CREATE INDEX idx_tmdb_movies_fetched ON tmdb_movies(last_fetched_at);
+CREATE INDEX idx_tmdb_movies_updated ON tmdb_movies(updated_at);
 
 CREATE TABLE tmdb_releases (
   movie_id      INTEGER NOT NULL REFERENCES tmdb_movies(id) ON DELETE CASCADE,
@@ -82,17 +78,10 @@ CREATE TABLE tmdb_releases (
 CREATE INDEX idx_tmdb_releases_premiere
   ON tmdb_releases(release_date, type) WHERE type = 1;
 
-CREATE TABLE tmdb_fetch_failures (
-  movie_id   INTEGER NOT NULL PRIMARY KEY REFERENCES tmdb_movies(id) ON DELETE CASCADE,
-  last_error TEXT NOT NULL,
-  attempts   INTEGER NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
 -- one row per pipeline execution (06 §9: cdc_log generalized)
 CREATE TABLE tmdb_runs (
   id           INTEGER PRIMARY KEY,
-  kind         TEXT NOT NULL,                -- 'bootstrap' | 'cdc' | 'repair' | 'seed'
+  kind         TEXT NOT NULL,                -- 'seed' | 'crawl' | 'cdc' | 'repair'
   started_at   TEXT NOT NULL,
   finished_at  TEXT,
   window_start TEXT,

@@ -80,28 +80,28 @@ ACs, which cite these by number.
 - M2.4 Fetches are paced to the configured rate (default 38 rps, measured);
   a `429` is honored via its `Retry-After` (header, then body `retry_after`),
   falling back to exponential backoff when that is absent.
-- M2.5 Planner: first run lists all seed ids; a re-seed lists only ids with
-  no successful fetch; `refetch-stale N` lists stale-`ok` ids; ordering is
-  new-ids-first then popularity-descending; `limit` bounds the list;
-  `dry-run` reports the count without fetching.
-- M2.6 `UpsertMovie`: inserts a new movie, updates an existing one;
-  `tmdb_releases` is replaced via delete-then-insert (handles rows added
-  *and* removed between fetches); `tmdb_fetch_failures` is upserted on
-  failure / deleted on success; a 404 writes a tombstone
-  (`fetch_status='not_found'`, `details_json='{}'`).
-- M2.7 Crawl pool per-request lifecycle: 200 → upsert `ok`; 404 →
-  tombstone (no retry); 429 → honor `Retry-After` (else backoff) then
-  success, 5xx → backoff; 401/403 → abort the run; exhausted retries → a
-  `failed` row + failure entry; the
+- M2.5 Planner: first run lists all seed ids; a re-seed lists only the
+  unfetched (ids with no `tmdb_movies` row); ordering is new-ids-first then
+  popularity-descending; `limit` bounds the list; `dry-run` reports the
+  count without fetching.
+- M2.6 `UpsertMovie`: inserts a new movie, updates an existing one
+  (`updated_at`/`updated_by` set); `tmdb_releases` is replaced via
+  delete-then-insert (handles rows added *and* removed between fetches);
+  a 404 and a failed fetch both write no row (left unfetched, retried next
+  run).
+- M2.7 Crawl pool per-request lifecycle: 200 → upsert the movie row; 404 →
+  no write (no retry); 429 → honor `Retry-After` (else backoff) then
+  success, 5xx/network → backoff; 401/403 → abort the run;
+  exhausted retries → leave unfetched (no row, retried next run); the
   worker→writer queue is bounded (backpressure).
 - M2.8 A crawl run records a `tmdb_runs` row (`kind='crawl'`) and
   refreshes `app_state` rollups (`crawl_started_at`/`crawl_finished_at`,
-  `movies_ok`, `movies_not_found`).
+  `movies_ok`).
 - M2.9 First startup (empty DB) auto-runs: M1 seed → the full crawl to
   completion; the UI shows progress (done/total, rate, ETA) the whole time.
 - M2.10 Resumability: a crawl killed mid-way is resumed on restart —
   the planner re-derives the remaining ids and the run converges (no
-  re-fetch of already-`ok` ids).
+  re-fetch of already-fetched ids).
 - M2.11 `/api/status` reflects the active crawl (state, progress) and
   reports it accurately.
 - M2.12 Streaming invariant: peak memory is bounded (no full-corpus
@@ -215,15 +215,15 @@ fixtures via `tests/common`).
 
 **Design**
 
-- *Modes* (P1 §5), each a SQL query over `tmdb_seed_ids` ⋈ `tmdb_movies`:
-  - **default** (first run / re-seed): `LEFT JOIN`, keep `m.id IS NULL OR
-    m.fetch_status != 'ok'` → all ids with no successful fetch.
-  - **refetch-all**: every seed id (full mirror refresh).
-  - **refetch-stale N**: `fetch_status='ok' AND last_fetched_at < (now − N d)`.
-  - **retry-failures**: `fetch_status = 'failed'`.
-- *Ordering* — new ids first, then popularity descending:
-  `ORDER BY (m.id IS NULL) DESC, s.popularity DESC` (the `tmdb_seed_ids`
-  popularity is the ordering key; `original_title` is not used).
+- *Mode* — a single mode: `tmdb_seed_ids LEFT JOIN tmdb_movies WHERE
+  m.id IS NULL` → every seed id with **no fetched row**. A 404 and a failed
+  fetch both write no row, so both re-fetch on the next run (accepted until
+  proven a problem — see M2.6). First run and re-seed are the same query.
+  *(P1 §5 also defined `refetch-all` / `refetch-stale` / `retry-failures`;
+  dropped — a festival catalog's premiere data is historical and stable.)*
+- *Ordering* — popularity descending: `ORDER BY s.popularity DESC` (the
+  `tmdb_seed_ids` popularity is the ordering key; `original_title` is not
+  used). Every returned id has no row, so there is no new-vs-existing tier.
 - *Bounds* — `limit N` appends `LIMIT N`; `dry-run` returns the count only
   (no fetch).
 - *Output* — a **materialized** `Vec<i64>` (the streaming-model decision,
@@ -232,16 +232,13 @@ fixtures via `tests/common`).
 
 **Acceptance criteria**
 
-- I3.1 First run (empty `tmdb_movies`): planner returns all seed ids,
-  ordered new-first (all are new) then popularity desc. *(M2.5)*
-- I3.2 Re-seed: pre-seed `tmdb_movies` with some `ok` rows → planner
-  returns only the missing/non-`ok` ids. *(M2.5, M2.10)*
-- I3.3 `refetch-stale 30`: returns exactly the `ok` ids older than 30 d;
-  `refetch-all` returns everything; `retry-failures` returns exactly the
-  `failed` ids. *(M2.5)*
-- I3.4 Ordering: a mixed fixture (new + popular-existing + unpopular) is
-  returned new-first, then popularity-desc. *(M2.5)*
-- I3.5 `limit 10` returns 10; `dry-run` returns the full count without a
+- I3.1 First run (empty `tmdb_movies`): planner returns every seed id —
+  count == seed row count. *(M2.5)*
+- I3.2 Partial corpus: pre-seed `tmdb_movies` with some fetched rows →
+  planner returns only the ids with no row. *(M2.5, M2.10)*
+- I3.3 Ordering: a fixture with varied popularity is returned strictly in
+  popularity-desc order. *(M2.5)*
+- I3.4 `limit 10` returns 10; `dry-run` returns the full count without a
   fetch. *(M2.5)*
 
 ---
@@ -249,49 +246,40 @@ fixtures via `tests/common`).
 ## I4 — Writer: `UpsertMovie`
 
 **Purpose:** the per-movie write path. One job = one movie = one committed
-transaction: upsert `tmdb_movies`, replace its `tmdb_releases`, reconcile
-`tmdb_fetch_failures`. This is the durability/resumability unit (P1 §7.2).
+transaction: upsert `tmdb_movies` (content + `updated_at`/`updated_by`),
+replace its `tmdb_releases`. This is the durability/resumability unit
+(P1 §7.2).
 
 **Files:** `src/store/writer.rs` (extend the `WriteJob` enum + a handler).
 
 **Design**
 
-- *Job* — `WriteJob::UpsertMovie { payload: MoviePayload, status:
-  FetchStatus, last_error: Option<String>, reply }`. `payload` carries the
-  flat `MovieCols`, the `Vec<ReleaseRow>`, and the compacted
-  `details_json` (all produced by I1/I5 — the writer does no parsing).
+- *Job* — `WriteJob::UpsertMovie { payload: MoviePayload, reply }`.
+  `payload` carries the flat `MovieCols`, the `Vec<ReleaseRow>`, and the
+  compacted `details_json` — produced by I1/I5 from a **200** only. A 404
+  and a failed fetch never reach the writer (the pool writes nothing for
+  them — the id stays unfetched). The writer does no parsing.
 - *Transaction* (one, per movie — P1 §7.2):
   1. `INSERT INTO tmdb_movies (…) ON CONFLICT(id) DO UPDATE SET …` — all
-     denormalized cols, `details_json`, `fetch_status`, `fetch_attempts`,
-     `last_fetched_at`, `present_in_seed=1`.
+     denormalized cols, `details_json`, `updated_at = now`, `updated_by =
+     'crawl'`.
   2. `DELETE FROM tmdb_releases WHERE movie_id=?` then batch
-     `INSERT OR IGNORE INTO tmdb_releases …` — delete-then-insert handles
-     both added *and* removed festival rows between fetches.
-  3. `ok`/`not_found` → `DELETE FROM tmdb_fetch_failures WHERE movie_id=?`;
-     `failed` → upsert `tmdb_fetch_failures(movie_id, last_error, attempts,
-     updated_at)`.
-  4. `COMMIT`.
-- *Tombstone* (`not_found`): flat cols NULL, `details_json='{}'`,
-  `fetch_status='not_found'` — the id stays present so a later re-addition
-  is a normal upsert (P1 §7.2).
+     `INSERT … INTO tmdb_releases …` — delete-then-insert handles both added
+     *and* removed festival rows between fetches.
+  3. `COMMIT`.
 - *Progress* — the writer stays generic: it replies per job; the crawl's
   progress is owned by the pool (I5). The writer remains the **only** write
   path.
 
 **Acceptance criteria**
 
-- I4.1 New movie: upsert inserts a `tmdb_movies` row + its `tmdb_releases`
-  rows + no `tmdb_fetch_failures` row; `fetch_status='ok'`. *(M2.6)*
+- I4.1 New movie (200): upsert inserts a `tmdb_movies` row (content +
+  `updated_at`/`updated_by`) + its `tmdb_releases` rows. *(M2.6)*
 - I4.2 Update: re-upsert the same id with changed data → the row is
   updated (not duplicated) and `tmdb_releases` fully replaced. *(M2.6)*
 - I4.3 Release replacement: upsert with a release row *removed* from a prior
   fetch → that row is gone after the upsert (delete-then-insert). *(M2.6)*
-- I4.4 Failure: `status=failed` + `last_error` → the movie row is upserted
-  with `fetch_status='failed'` and a `tmdb_fetch_failures` row; a later
-  `ok` upsert deletes the failure row. *(M2.6, M2.7)*
-- I4.5 Tombstone: `status=not_found` → `fetch_status='not_found'`,
-  `details_json='{}'`, flat cols NULL, no releases. *(M2.6)*
-- I4.6 One transaction per movie: an error mid-transaction rolls back only
+- I4.4 One transaction per movie: an error mid-transaction rolls back only
   that movie (a following movie's upsert still commits). *(M2.6, M2.10)*
 
 ---
@@ -316,17 +304,18 @@ a real writer over temp SQLite).
   They pull movie ids from a bounded job channel (fed by the planner, I6).
 - *Per-request lifecycle* (P1 §6.1–6.7):
   1. `acquire()` a token (I2) → `GET` the movie (I1).
-  2. `200` → parse → `MoviePayload` → `UpsertMovie{status:ok}` to the
+  2. `200` → parse → `MoviePayload` → `UpsertMovie{payload}` (full) to the
      **bounded** writer queue (1000). A full queue blocks the worker
      (backpressure — no unbounded memory).
-  3. `404` → `UpsertMovie{status:not_found}` (tombstone); **no retry**.
+  3. `404` → **no write** (the id stays unfetched); **no retry**; counted
+     as `not_found` in the run log.
   4. `429` → honor the wait the server gives: read `Retry-After` (header:
      seconds, capped ~60 s; else the body's `retry_after`), sleep it, retry.
      No `Retry-After` present → fall back to exponential backoff
      1s,2s,4s,8s,16s (+25% jitter). `5xx` → same exponential backoff, up to
      `--retries`/`FILMFEST_TMDB_RETRIES` (default 5).
-  5. Exhausted retries → `UpsertMovie{status:failed, last_error}`; crawl
-     continues.
+  5. Exhausted retries → **no write** (the id is left unfetched, so it
+     re-plans next run); counted as a failure; crawl continues.
   6. `401`/`403` → **abort the whole run** (bad key — signal the run task,
      stop pulling jobs). *(M2.2, M2.7)*
   7. Network/timeout (30 s) → same backoff path as 5xx.
@@ -334,23 +323,24 @@ a real writer over temp SQLite).
   error) workers stop pulling and in-flight requests finish; the run
   surfaces the failure (I6 records it).
 - *Progress* — the pool owns an `Arc<CrawlProgress>` snapshot (atomic
-  `done`, `total`, `not_found`, `failures`, `started_at`), updated as each
-  job's write completes (attributed by the status the pool sent). This is the
-  single source for the UI poll and the time-based log ticker (I6) — no
-  separate per-1000 broadcast for the crawl.
+  `done`, `total`, `ok`, `not_found`, `failed`, `started_at`), updated in
+  memory as each request settles. This is the single source for the UI poll
+  and the time-based log ticker (I6) — no separate per-1000 broadcast for
+  the crawl.
 
 **Acceptance criteria**
 
-- I5.1 Stub 200 → a `tmdb_movies` row `fetch_status='ok'` with releases.
+- I5.1 Stub 200 → a `tmdb_movies` row (`updated_at` set) with releases.
   *(M2.7)*
-- I5.2 Stub 404 → tombstone row, no retry (exactly one request). *(M2.7)*
-- I5.3 Stub 500, 500, 200 → the movie is fetched, `attempts=3` recorded,
-  final `fetch_status='ok'`. *(M2.7)*
+- I5.2 Stub 404 → no row written, no retry (exactly one request), counted
+  as `not_found`. *(M2.7)*
+- I5.3 Stub 500, 500, 200 → the movie is fetched (row written) after 3
+  attempts. *(M2.7)*
 - I5.4 Stub 401 on the first request → the run aborts (no further ids
   fetched), error propagates to I6. *(M2.7, M2.2)*
-- I5.5 Stub 5xx on every attempt (retries exhausted) → `fetch_status=
-  'failed'` + a `tmdb_fetch_failures` row; the crawl continues to the next
-  id. *(M2.7)*
+- I5.5 Stub 5xx on every attempt (retries exhausted) → no row written (left
+  unfetched), counted as a failure; the crawl continues to the next id.
+  *(M2.7)*
 - I5.6 A 429 carrying `Retry-After: 10` sleeps ~10 s (the measured wait
   matches the header) then retries; a 429 with **no** `Retry-After` falls
   back to exponential backoff. *(M2.7, M2.4)*
@@ -374,17 +364,17 @@ complete.
 - *Config* — add `FILMFEST_TMDB_RPS_LIMIT` (38), `FILMFEST_TMDB_WORKERS` (24),
   `FILMFEST_TMDB_RETRIES` (5), `FILMFEST_TMDB_PROGRESS_INTERVAL_SECS` (10; `0` = off).
   `TMDB_API_KEY` already required (M1 config).
-- *Orchestration* — `crawl(store, client, key, cfg, requested, limit,
-  mode) -> CrawlReport`: (1) `validate_key` (I1) — fail fast, no crawl on
-  a bad key; (2) ensure the M1 seed is loaded (reuse the existing seed
+- *Orchestration* — `crawl(store, client, key, cfg, requested, limit)
+  -> CrawlReport`: (1) `validate_key` (I1) — fail fast, no crawl on a bad
+  key; (2) ensure the M1 seed is loaded (reuse the existing seed
   pipeline); (3) `plan` (I3) → materialized id list + total; (4) run the
   `pool` (I5) over the list; (5) record the run (below). A `CrawlReport {
-  requested_mode, ids, upserts, not_found, failures, duration_ms, aborted }`
-  is the single source for the run row, logs, and the API response.
+  ids, upserts, not_found, failures, duration_ms, aborted }` is the single
+  source for the run row, logs, and the API response.
 - *Run recording* — a `tmdb_runs` row `kind='crawl'` (ids, upserts,
-  not_found, failures, duration_ms, `detail` = `{mode, rate, workers,
+  not_found, failures, duration_ms, `detail` = `{rate, workers,
   aborted, reason?}`) and `app_state` rollups: `crawl_started_at`,
-  `crawl_finished_at`, `movies_ok`, `movies_not_found` (P1 §3.5). A failed
+  `crawl_finished_at`, `movies_ok` (P1 §3.5). A failed
   run (bad key, 401/403 abort, run error) writes `detail.status='failed'`
   and leaves the rollups at their last good values.
 - *State machine* — add `Mode::Crawl` (distinct from `Seeding`:
@@ -392,12 +382,10 @@ complete.
   Steady→Crawl→Steady; single-flight (a second `start-crawl` while
   Crawl → 409). Paused blocks a new crawl.
 - *Actions* — `POST /api/actions/start-crawl` (body
-  `{ mode?, limit?, date? }`, default mode = re-seed-delta),
-  `POST /api/actions/retry-failures`, `POST /api/actions/refetch-stale`
-  (`{ days }`) — thin wrappers over `crawl(...)` with the mode/limit
-  set. 409 while Crawl/Paused. *(M2.11)*
+  `{ limit?, date? }`) — the single mode is the re-seed-delta, so there is
+  no `mode` field. 409 while Crawl/Paused. *(M2.11)*
 - *Auto-crawl* — startup: after the M1 auto-seed, if the DB has **no
-  `fetch_status='ok'` movies yet** (empty corpus), enter Crawl and run
+  `tmdb_movies` rows yet** (empty corpus), enter Crawl and run
   to completion (UI shows progress from second zero). An already-partial
   corpus does **not** auto-crawl (resume is an explicit action, M2.10).
 - *Progress* — the pool's `CrawlProgress` snapshot (I5) is surfaced in
@@ -419,12 +407,10 @@ complete.
   (done/total) during the run. *(M2.9, M2.11)*
 - I6.3 Bad key: `start-crawl` with a failing `/configuration` → no
   crawl, run row `status='failed'`, rollups unchanged. *(M2.2, M2.8)*
-- I6.4 `start-crawl` while Crawl → 409; while Paused → 409;
-  `retry-failures` / `refetch-stale 30` drive the corresponding planner
-  mode. *(M2.11, M2.5)*
+- I6.4 `start-crawl` while Crawl → 409; while Paused → 409. *(M2.11)*
 - I6.5 Resumability: a crawl killed mid-way (SIGTERM) → restart
-  re-plans (default mode) → only unfetched ids are fetched → the corpus
-  converges to all-`ok` (no re-fetch of `ok` ids). *(M2.10)*
+  re-plans → only unfetched ids are fetched → the corpus
+  converges (no re-fetch of already-fetched ids). *(M2.10)*
 - I6.6 Memory: a crawl of a large fixture keeps peak RSS bounded (no
   full-corpus materialization) — the job list + one write queue + N
   in-flight responses only. *(M2.12)*
