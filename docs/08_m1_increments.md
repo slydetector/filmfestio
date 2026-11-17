@@ -48,8 +48,8 @@ increment ACs, which cite these by number.
 - M1.4 SIGTERM → exit 0 in < 5 s with WAL checkpoint; restart re-opens the
   DB without schema re-creation (gated by `app_state.schema_version`).
 - M1.5 First startup (empty data dir) auto-ingests the newest available
-  seed; `app_state` seed columns and the `tmdb_seed_ids` row count match
-  the downloaded file exactly.
+  seed (streamed); `app_state` seed columns and the `tmdb_seed_ids` row
+  count match the streamed body exactly.
 - M1.6 `force-seed` accepts an explicit date; unavailable dates fall back
   and the response reports the *actually used* date.
 - M1.7 Re-running the same seed is idempotent: zero deletions, new `tmdb_runs`
@@ -99,7 +99,10 @@ embedded migrations), and serves the addon manifest + `/healthz`.
   debug line prints port/host only).
 - *Logging* — `tracing` + `tracing-subscriber`, **human-readable** lines
   to stdout (the fmt layer's pretty/compact format: timestamp, level,
-  target, message — colored in a TTY, no JSON). A custom `Layer` mirrors
+  target, message — colored in a TTY, no JSON). Level via `RUST_LOG` only,
+  default filter `filmfest=debug` (this crate at debug; dependency crates
+  silent — their per-query debug lines would drown workload logs). A
+  custom `Layer` mirrors
   the same human-readable lines into a `Mutex<VecDeque<String>>` capped at
   1000 entries (the ring buffer consumed by `/api/log` in I5, so the UI
   shows exactly what the terminal shows).
@@ -108,9 +111,14 @@ embedded migrations), and serves the addon manifest + `/healthz`.
     1.3M lines, the M2 crawl's 1.28M requests); `debug` = periodic
     progress for large workloads (one line per ~1000 items) and per-item
     for bounded ones, plus state transitions; `info` = run lifecycle
-    events (seed completed, run started/finished, mode changes). The
-    default level (`debug`) must never emit per-item volume for large
-    workloads.
+    events (completion — seed loaded/ingested —, run started/finished,
+    mode changes). The seed is ONE streaming pipeline (fetch → gzip →
+    parse → load); it logs an `info` start line, one `debug` progress
+    line every 100 000 rows in the shape `… in progress: {N} rows` (no
+    percentage — the streamed length is unknown up front), and a bare
+    `info` completion line `… done`; the writer's load logs `seed load
+    starting` / `seed load done rows={N}`. The default level (`debug`)
+    must never emit per-item volume for large workloads.
   The config summary logged at startup shows the effective config without
   the key.
 - *Store* — `sqlx` (sqlite, bundled) async pool (max 8, min 1). Connect
@@ -192,8 +200,10 @@ run directly on the shared sqlx pool (native async).
      schema, rebuild binary". Future increments add migration files.
 - *Writer* — one tokio task, `mpsc::Receiver<WriteJob>`; each job is
   native async sqlx work (transactions via `pool.begin()`); jobs (M1 set):
-  - `LoadSeed { rows: Vec<SeedRow> }` → tx: `DELETE FROM tmdb_seed_ids` +
-    bulk insert (batches of 5k) → commit.
+  - `LoadSeedStream { batches, max }` → one held tx: `DELETE FROM
+    tmdb_seed_ids` + streamed insert (5k-row batches over a bounded
+    channel, `max` = FILMFEST_MAX_SEED_RECORDS cap) → commit on
+    end-of-stream (the sender drops).
   - `ApplySeedDiff { seed_date, seed_file, row_count, run_started_at }`
     → tx A: `present_in_seed` flip both directions;
     tx B: `DELETE FROM tmdb_movies WHERE present_in_seed=0` (cascade);
@@ -236,53 +246,55 @@ run directly on the shared sqlx pool (native async).
 
 ## I3 — Seed: date planning, download, parse
 
-**Purpose:** the seed file is acquired (with date fallback and retries)
-and parsed into rows — pure input stage, no DB writes yet, so it is
-testable in isolation against fixtures and the live export.
+**Purpose:** the seed is acquired (with date fallback and retries) and
+streamed into rows — pure input stage, no DB writes yet, so it is
+testable in isolation against fixtures and the live export. There is no
+on-disk seed file: the body is consumed exactly once, top to bottom.
 
-**Files:** `src/seed/{dates,download,parse}.rs`.
+**Files:** `src/seed/{dates,acquire,stream}.rs`.
 
 **Design**
 
 - *Dates* — `plan_dates(requested: Option<Date>) -> Vec<Date>`:
-  `requested` (or today, UTC) first, then each prior day up to the fixed
-  constant `TMDB_MAX_SEED_LOOKBACK_DAYS = 85` (TMDB retains exports for 3
-  months — 04 §13; not configurable). Deterministic; unit-tested including
-  the boundary (exactly 85 days back).
-- *Download* — for each date: `GET {base}/movie_ids_{MM}_{DD}_{YYYY}.
-  json.gz` (unauthenticated reqwest, 60 s timeout) → stream to
-  `{data_dir}/seeds/movie_ids_….json.gz.part`, rename on success
-  (crash-safe; a leftover `.part` is re-downloaded). Completed files are
-  reused without re-downloading. Status handling: 403/404 → next date;
-  5xx/network → retry ×3 with 5 s/15 s/45 s + jitter **for that date**,
-  then next date; every date exhausted → `SeedAcquisitionError { tried:
-  [(date, status|error), …] }`. Result: `SeedFile { date, url, path,
-  bytes }`. **Decision (2026-11-16):** the `tried` status records the
-  bare HTTP status code (e.g. `"404"`), not the reason phrase ("404
-  Not Found") — the code is the stable contract; the phrase is
-  server-dependent prose and tests should assert on the code only.
-- *Parse* — `flate2` GzDecoder → line-by-line (BufRead, no full-file
-  materialization) → serde per line into `SeedRow { id: i64, popularity:
-  f64 }` (`adult`/`original_title`/`video` dropped — unused downstream;
-  only the main non-adult file is ingested — adult content is not
-  supported, project decision). Malformed line → counted, skipped, first 3
-  samples kept for reporting. Empty file → clear error (not a valid
-  seed). Truncated gzip → `IoError` with byte offset, clear message.
-  Result: `ParsedSeed { rows, total_lines, malformed, samples }`.
+  `requested` (or today, UTC) first, then each prior day up to 85
+  candidates (TMDB retains exports for 3 months — 04 §13; not
+  configurable). Deterministic; unit-tested including the boundary.
+- *Acquire* — for each date: `GET {base}/movie_ids_{MM}_{DD}_{YYYY}.
+  json.gz` (unauthenticated reqwest, 60 s timeout). On 200 the **live
+  response is kept to stream from — nothing is written to disk** (the
+  body is piped straight into the pipeline, §I4). Status handling:
+  403/404 (any 4xx) → next date; 5xx/network → retry ×3 with 5 s/15 s/45 s
+  + jitter **for that date**, then next date; every date exhausted →
+  `AcquireError { tried: [(date, status), …] }`. Result:
+  `ResolvedSeed { date, url, response, attempts, tried }`. **Decision
+  (2026-11-16):** the `tried` status records the bare HTTP status code
+  (e.g. `"404"`), not the reason phrase ("404 Not Found") — the code is
+  the stable contract; tests assert on the code only.
+- *Stream (parse)* — the response body is piped in one pass:
+  `bytes_stream → StreamReader → async-compression GzipDecoder →
+  FramedRead(LinesCodec) → serde per line into SeedRow { id,
+  original_title, popularity }` (`adult`/`video` dropped — unused
+  downstream; `original_title` kept for inspection/debugging; the main
+  non-adult file is the seed — adult content is not supported, project
+  decision). Malformed line → counted, skipped, first 3 samples kept. Empty
+  stream → clear error (not a valid seed). A truncated body (gzip
+  mid-stream) → clear error. The full pipeline (parse → 5k-row batches →
+  writer load) is I4.
 
 **Acceptance criteria**
 
 - I3.1 Unit tests: date planning (explicit date, default-today via
-  injected clock, backtrack boundary); parse over fixtures — valid lines,
-  mixed malformed (count + samples), empty file, truncated gzip.
-- I3.2 Stub-HTTP integration: date N → 403, N−1 → 200 → `SeedFile.date`
-  is N−1 and `tried` records both; 500, 500, 200 on one date → success
-  with `attempts=3` recorded.
+  injected clock, boundary); stream-parse over fixtures — valid lines,
+  mixed malformed (count + samples), empty body, truncated gzip.
+- I3.2 Stub-HTTP integration: date N → 403, N−1 → 200 →
+  `ResolvedSeed.date` is N−1 and `tried` records both; 500, 500, 200 on
+  one date → success with `attempts=3` recorded.
 - I3.3 Live check (scripted, in README): against the real
   `files.tmdb.org` export, `row_count == zcat file | wc -l` and id
   uniqueness holds (`SELECT COUNT(DISTINCT id)`). *(M1.5 partial)*
-- I3.4 A partially downloaded `.part` from a killed run is re-downloaded,
-  not reused (test kills the stream mid-body via stub).
+- I3.4 A truncated body (stub writes half the file, full Content-Length)
+  surfaces a clear gzip/EOF error, not a silent partial load (exercised
+  end-to-end in I4.6).
 
 ---
 
@@ -293,17 +305,19 @@ testable in isolation against fixtures and the live export.
 recorded. End-to-end seed is now real; the daemon's core loop (minus HTTP)
 works.
 
-**Files:** `src/seed/ingest.rs`, tests in `tests/seed_diff.rs`.
+**Files:** `src/seed/stream.rs`, tests in `tests/seed_stream.rs`.
 
 **Design**
 
-- *Pipeline* — `ingest(store, seed_file, parsed, run_started_at) ->
-  IngestReport`: submits the three writer jobs from I2 in order
-  (LoadSeed → ApplySeedDiff → done), awaiting each oneshot. The
-  `IngestReport { date_used, url, row_count, malformed, samples,
-  deletions, deleted_sample, duration_ms }` is the single source for the
-  UI response (I5), logs, and the `tmdb_runs.detail` JSON
-  (`{tried_dates, attempts, malformed, samples}`).
+- *Pipeline* — `run(client, store, base, requested, today, opts, max) ->
+  IngestReport`: resolve a date (§I3), then stream the body through parse
+  into 5k-row batches sent to the writer's `LoadSeedStream` job (bounded
+  channel → backpressure; the held transaction commits on end-of-stream),
+  then `ApplySeedDiff` — one transaction per stage, each awaited over its
+  oneshot. The `IngestReport { date_used, url, row_count, total_lines,
+  malformed, samples, deletions, deleted_sample, duration_ms }` is the
+  single source for the UI response (I5), logs, and the `tmdb_runs.detail`
+  JSON (`{tried_dates, attempts, malformed, samples}`).
 - *Deletion semantics* (exactly P1 §4): flip marks all current rows 0,
   then re-marks ids present in `tmdb_seed_ids`; ids left at 0 are deleted
   by the cascade (removes `tmdb_releases` + `tmdb_fetch_failures` rows with
@@ -323,7 +337,8 @@ works.
   `ids=4`, `deletions=1`, `deleted_ids=[1]`; `app_state.seed_date` = B.
 - I4.2 Real ingest (M1.5): after ingest, `app_state` holds
   `seed_date`/`seed_file`/`seed_row_count`/`seed_ingested_at` matching the
-  file, and `SELECT COUNT(*) FROM tmdb_seed_ids` equals the row count.
+  streamed body, and `SELECT COUNT(*) FROM tmdb_seed_ids` equals the row
+  count.
 - I4.3 Idempotent re-run (M1.7): second ingest of the same seed →
   zero deletions, same counts, second `tmdb_runs` row present.
 - I4.4 Date fallback visible (M1.6): ingest with an unavailable requested
@@ -331,7 +346,7 @@ works.
   and (via I5) the API response.
 - I4.5 Malformed tolerance (M1.9 partial): seed with 5 bad lines ingests,
   `malformed=5` + samples in `tmdb_runs.detail`, row count = good lines.
-- I4.6 Truncated/failed download (M1.9 partial): run fails with a clear
+- I4.6 Truncated/failed stream (M1.9 partial): run fails with a clear
   error, `app_state` unchanged from the last good seed, `tmdb_runs` row
   `failed`.
 - I4.7 Retry recorded (M1.10): stub 500/500/200 → ingest completes,

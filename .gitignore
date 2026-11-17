@@ -4,3 +4,4 @@
 chrome-mcp-profile/
 mitm_mcp_traffic.db
 .env
+filmfest.env

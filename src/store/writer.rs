@@ -10,9 +10,13 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 /// One parsed line of the TMDB seed file.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SeedRow {
     pub id: i64,
+    /// As in the seed file; kept for inspection/debugging (the M2 crawl
+    /// fetches the authoritative title into `tmdb_movies.title`).
+    pub original_title: String,
+    /// As in the seed file; used for M2 job ordering.
     pub popularity: f64,
 }
 
@@ -24,11 +28,16 @@ pub struct Progress {
     pub phase: &'static str,
 }
 
-/// Job enum. `LoadSeed`/`ApplySeedDiff` are seeded by I3; `SetMode` by I4.
+/// Job enum. `LoadSeedStream`/`ApplySeedDiff` seed the corpus; `SetMode`
+/// flips the daemon mode.
 #[allow(dead_code)]
 pub enum WriteJob {
-    LoadSeed {
-        rows: Vec<SeedRow>,
+    /// Streamed seed load: consumes `batches` until the sender drops
+    /// (end-of-stream), inserting under one held transaction, then commits
+    /// and replies with the inserted row count.
+    LoadSeedStream {
+        batches: mpsc::Receiver<Vec<SeedRow>>,
+        max: Option<u64>,
         reply: oneshot::Sender<Result<u64, String>>,
     },
     ApplySeedDiff {
@@ -90,22 +99,8 @@ async fn handle_job(
     job: WriteJob,
 ) -> Result<(), String> {
     match job {
-        WriteJob::LoadSeed { rows, reply } => {
-            // FILMFEST_MAX_SEED_RECORDS: process only the first N records
-            // (dev/testing against the 1.3M-line seed file).
-            let full = rows.len() as u64;
-            let rows = match max {
-                Some(n) if full > n => &rows[..n as usize],
-                _ => &rows,
-            };
-            if (rows.len() as u64) != full {
-                tracing::info!(
-                    limited = rows.len(),
-                    full,
-                    "seed truncated to FILMFEST_MAX_SEED_RECORDS"
-                );
-            }
-            let _ = reply.send(load_seed(pool, rows, progress).await);
+        WriteJob::LoadSeedStream { batches, reply, .. } => {
+            let _ = reply.send(load_seed_stream(pool, batches, max, progress).await);
         }
         WriteJob::ApplySeedDiff {
             seed_date,
@@ -141,15 +136,20 @@ async fn handle_job(
     Ok(())
 }
 
-/// DELETE + bulk insert (5k batches) in one transaction. Rollback on any
-/// mid-batch error leaves the table exactly as it was.
-async fn load_seed(
+/// DELETE + streamed insert under ONE held transaction. Batches arrive
+/// over `batches` (the seed pipeline); end-of-stream (sender dropped)
+/// commits. Rollback on any mid-stream error leaves the table exactly as
+/// it was. `max` (FILMFEST_MAX_SEED_RECORDS) stops inserting after N rows
+/// while keeping the channel drained.
+async fn load_seed_stream(
     pool: &SqlitePool,
-    rows: &[SeedRow],
+    mut batches: mpsc::Receiver<Vec<SeedRow>>,
+    max: Option<u64>,
     progress: &broadcast::Sender<Progress>,
 ) -> Result<u64, String> {
-    let total = rows.len() as u64;
+    tracing::info!("seed load starting");
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let mut done: u64 = 0;
     {
         sqlx::query("DELETE FROM tmdb_seed_ids;")
             .execute(&mut *tx)
@@ -157,30 +157,37 @@ async fn load_seed(
             .map_err(|e| e.to_string())?;
         // Per-row execute with a cached statement (same SQL string → the
         // connection's statement cache reuses the prepared statement).
-        const INSERT_SQL: &str = "INSERT INTO tmdb_seed_ids (id, popularity) VALUES (?1, ?2)";
-        const BATCH: usize = 5_000;
-        let mut done: u64 = 0;
-        for chunk in rows.chunks(BATCH) {
-            for row in chunk {
+        const INSERT_SQL: &str =
+            "INSERT INTO tmdb_seed_ids (id, popularity, original_title) VALUES (?1, ?2, ?3)";
+        while let Some(batch) = batches.recv().await {
+            for row in &batch {
+                if let Some(n) = max
+                    && done >= n
+                {
+                    break;
+                }
                 let mut args = SqliteArguments::default();
                 args.add(row.id).map_err(|e| e.to_string())?;
                 args.add(row.popularity).map_err(|e| e.to_string())?;
+                args.add(&row.original_title).map_err(|e| e.to_string())?;
                 (&mut *tx)
                     .execute((INSERT_SQL, Some(args)))
                     .await
                     .map_err(|e| e.to_string())?;
+                done += 1;
             }
-            done += chunk.len() as u64;
+            // total=0: indeterminate (the stream length is unknown up
+            // front) — the UI renders it as a running count.
             let _ = progress.send(Progress {
                 done,
-                total,
+                total: 0,
                 phase: "load-seed",
             });
         }
     }
     tx.commit().await.map_err(|e| e.to_string())?;
-    tracing::info!(rows = total, "seed rows loaded");
-    Ok(total)
+    tracing::info!(rows = done, "seed load done");
+    Ok(done)
 }
 
 /// Three independent transactions (crash at any point → re-run is
@@ -310,7 +317,7 @@ async fn set_mode(pool: &SqlitePool, at: &str) -> Result<(), String> {
 fn iso_utc(ts: Timestamp) -> String {
     ts.to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .datetime()
-        .strftime("[%Y-%m-%dT%H:%M:%SZ")
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
         .to_string()
 }
 

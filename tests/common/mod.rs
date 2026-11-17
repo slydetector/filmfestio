@@ -5,6 +5,64 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 
+/// Seed the corpus directly via writer jobs (streaming load + diff),
+/// with no HTTP. Gives the store the same state a real seed run produces
+/// (app_state seed columns + tmdb_seed_ids + a tmdb_runs row). Used by
+/// the web API tests to pre-seed.
+#[allow(dead_code)]
+pub async fn seed_rows(store: &filmfest::store::Store, date: jiff::civil::Date, rows: &[i64]) {
+    use filmfest::store::writer::{SeedRow, WriteJob};
+    let seed_date = date.strftime("%Y-%m-%d").to_string();
+    let seed_file = date.strftime("movie_ids_%m_%d_%Y.json.gz").to_string();
+    let started = jiff::Timestamp::now();
+
+    let seeded: Vec<SeedRow> = rows
+        .iter()
+        .map(|id| SeedRow {
+            id: *id,
+            original_title: format!("T{id}"),
+            popularity: *id as f64 * 0.5,
+        })
+        .collect();
+
+    // Streaming load: one batch, then end-of-stream.
+    let (btx, brx) = tokio::sync::mpsc::channel::<Vec<SeedRow>>(4);
+    let (ltx, lrx) = tokio::sync::oneshot::channel();
+    store
+        .writer_tx()
+        .send(WriteJob::LoadSeedStream {
+            batches: brx,
+            max: None,
+            reply: ltx,
+        })
+        .await
+        .unwrap();
+    for chunk in seeded.chunks(5_000) {
+        btx.send(chunk.to_vec()).await.unwrap();
+    }
+    drop(btx);
+    let row_count = lrx.await.unwrap().unwrap();
+
+    // Apply the diff (app_state + tmdb_runs row).
+    let detail = format!(
+        "{{\"status\":\"ok\",\"tried_dates\":[{{\"date\":\"{seed_date}\",\"status\":\"200\"}}],\"attempts\":1,\"malformed\":0,\"samples\":[]}}"
+    );
+    let (atx, arx) = tokio::sync::oneshot::channel();
+    store
+        .writer_tx()
+        .send(WriteJob::ApplySeedDiff {
+            seed_date,
+            seed_file,
+            row_count,
+            run_started: started,
+            detail,
+            reply: atx,
+        })
+        .await
+        .unwrap();
+    arx.await.unwrap().unwrap();
+}
+
 #[allow(dead_code)]
 pub fn gz_bytes(data: &[u8]) -> Vec<u8> {
     use flate2::Compression;

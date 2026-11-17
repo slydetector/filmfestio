@@ -58,6 +58,9 @@ const POOL_MAX: u32 = 8;
 pub struct Store {
     data_dir: PathBuf,
     pool: SqlitePool,
+    /// `FILMFEST_MAX_SEED_RECORDS` cap, applied by the writer on each seed
+    /// load (None = no cap). The seed pipeline also stops pulling once hit.
+    max_seed_records: Option<u64>,
     /// Held for the process lifetime; dropping it (or exiting) releases
     /// the flock. Never read — that's the point.
     #[allow(dead_code)]
@@ -148,11 +151,17 @@ impl Store {
         Ok(Self {
             data_dir: cfg.data_dir.clone(),
             pool,
+            max_seed_records,
             lock,
             progress_tx,
             writer_tx: Mutex::new(Some(writer_tx)),
             writer_join: Mutex::new(Some(writer_join)),
         })
+    }
+
+    /// The `FILMFEST_MAX_SEED_RECORDS` cap (None = no cap).
+    pub fn max_seed_records(&self) -> Option<u64> {
+        self.max_seed_records
     }
 
     /// Clone of the pool (cheap — Arc inside). I5 handlers + I3 jobs.
@@ -224,6 +233,7 @@ mod tests {
         (1..=n as i64)
             .map(|i| SeedRow {
                 id: i,
+                original_title: format!("T{i}"),
                 popularity: i as f64,
             })
             .collect()
@@ -232,12 +242,23 @@ mod tests {
     async fn send_seed(
         s: &Store,
         rows: Vec<SeedRow>,
+        max: Option<u64>,
     ) -> tokio::sync::oneshot::Receiver<Result<u64, String>> {
+        let (btx, brx) = tokio::sync::mpsc::channel::<Vec<SeedRow>>(4);
         let (tx, rx) = tokio::sync::oneshot::channel();
         s.writer_tx()
-            .send(WriteJob::LoadSeed { rows, reply: tx })
+            .send(WriteJob::LoadSeedStream {
+                batches: brx,
+                max,
+                reply: tx,
+            })
             .await
             .unwrap();
+        // Stream rows in 5 000-row batches, then drop the sender (EOF).
+        for chunk in rows.chunks(5_000) {
+            btx.send(chunk.to_vec()).await.unwrap();
+        }
+        drop(btx);
         rx
     }
 
@@ -285,7 +306,7 @@ mod tests {
     async fn load_seed_rows() {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
-        let rx = send_seed(&s, seed_rows(7)).await;
+        let rx = send_seed(&s, seed_rows(7), None).await;
         assert_eq!(rx.await.unwrap().unwrap(), 7);
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tmdb_seed_ids")
             .fetch_one(&s.pool())
@@ -300,7 +321,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = test_cfg(dir.path());
         let s = Store::init(&cfg, Some(3)).await.unwrap();
-        let rx = send_seed(&s, seed_rows(10)).await;
+        let rx = send_seed(&s, seed_rows(10), Some(3)).await;
         assert_eq!(rx.await.unwrap().unwrap(), 3);
         s.close().await.unwrap();
     }
@@ -309,9 +330,9 @@ mod tests {
     async fn load_seed_replaces_previous() {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
-        let rx = send_seed(&s, seed_rows(5)).await;
+        let rx = send_seed(&s, seed_rows(5), None).await;
         assert_eq!(rx.await.unwrap().unwrap(), 5);
-        let rx = send_seed(&s, seed_rows(2)).await;
+        let rx = send_seed(&s, seed_rows(2), None).await;
         assert_eq!(rx.await.unwrap().unwrap(), 2);
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tmdb_seed_ids")
             .fetch_one(&s.pool())
@@ -341,8 +362,10 @@ mod tests {
             &s,
             vec![SeedRow {
                 id: 2,
+                original_title: "T2".into(),
                 popularity: 0.5,
             }],
+            None,
         )
         .await;
         rx.await.unwrap().unwrap();

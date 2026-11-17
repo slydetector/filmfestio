@@ -5,8 +5,9 @@
 
 -- diff workspace: ids of the most recently ingested seed (P1 §3.4, §4)
 CREATE TABLE tmdb_seed_ids (
-  id          INTEGER PRIMARY KEY,      -- TMDB movie id
-  popularity  REAL                      -- as in the seed file; job ordering
+  id             INTEGER PRIMARY KEY,   -- TMDB movie id
+  popularity     REAL,                  -- as in the seed file; job ordering
+  original_title TEXT                   -- as in the seed file; inspection/debug
 );
 
 -- application state: exactly one row (id = 1), Postgres-portable

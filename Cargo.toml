@@ -9,9 +9,9 @@ name = "filmfestd"
 path = "src/main.rs"
 
 [dependencies]
+async-compression = { version = "0.4", default-features = false, features = ["tokio", "gzip"] }
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
-flate2 = "1.1.11"
 fs2 = "0.4.3"
 futures-util = "0.3.34"
 jiff = "1.0.0"
@@ -22,9 +22,11 @@ serde_json = "1"
 sqlx = { version = "0.9.0", features = ["runtime-tokio", "sqlite", "migrate"] }
 thiserror = "2.0.21"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+tokio-util = { version = "0.7.20", default-features = false, features = ["codec", "io"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "ansi"] }
 
 [dev-dependencies]
+flate2 = "1.1.11"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

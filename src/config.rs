@@ -8,7 +8,7 @@
 //! | `FILMFEST_DATA_DIR` | `filmfest-data/` | Data dir (SQLite db lives here)|
 //! | `FILMFEST_MAX_SEED_RECORDS` | (unset = all) | Dev/testing: process only the first N seed records |
 //!
-//! Logging: `RUST_LOG` only (default `debug`) — no project-specific variable.
+//! Logging: `RUST_LOG` only (default `filmfest=debug`) — no project-specific variable.
 
 use std::path::PathBuf;
 

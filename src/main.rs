@@ -1,10 +1,9 @@
 mod cli;
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use clap::Parser;
-use filmfest::{config, log, server, shutdown, store};
+use filmfest::{config, log, seed, shutdown, state, store, web};
 
 #[tokio::main]
 async fn main() {
@@ -36,8 +35,7 @@ async fn main() {
         "config resolved (env vars; CLI flags override)"
     );
 
-    // I2: lock + pool + migrations + schema gate + writer. I3/I4/I5 add
-    // seed acquisition and the state machine around this.
+    // I2: lock + pool + migrations + schema gate + writer.
     let store = match store::Store::init(&cfg, cfg.max_seed_records).await {
         Ok(s) => s,
         Err(e) => {
@@ -55,14 +53,13 @@ async fn main() {
         "store ready"
     );
 
-    let state = server::AppState {
-        store: Arc::new(store),
-        ring,
-        started: Instant::now(),
-        cfg: Arc::new(cfg),
-    };
+    // I5: state machine + auto-seed on first startup (seed_date IS NULL).
+    let daemon = state::Daemon::new(Arc::new(store), seed::SEED_BASE_URL.to_string());
+    let state = web::AppState::new(daemon.clone(), ring, Arc::new(cfg));
+    let daemon = state.daemon.clone();
+    tokio::spawn(daemon.startup());
 
-    let serve = server::run(state.clone());
+    let serve = web::run(state.clone());
     tokio::select! {
         r = serve => {
             if let Err(e) = r {
@@ -71,7 +68,7 @@ async fn main() {
             }
         }
         _ = shutdown::wait_for_signal() => {
-            let clean = shutdown::close_within(&state.store).await;
+            let clean = shutdown::close_within(state.daemon.store()).await;
             std::process::exit(if clean { 0 } else { 130 });
         }
     }

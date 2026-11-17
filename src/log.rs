@@ -1,7 +1,8 @@
 //! Human-readable tracing setup: pretty lines on stdout, plus a bounded ring
 //! buffer that mirrors the same lines (surfaced later via `/api/log`).
 //!
-//! Logging is configured exclusively via `RUST_LOG` (default `debug`);
+//! Logging is configured exclusively via `RUST_LOG` (default
+//! `filmfest=debug`: this crate at debug, other crates silent);
 //! there is no project-specific log-level variable.
 
 use std::collections::VecDeque;
@@ -48,12 +49,16 @@ where
         let fmt = Format::default();
 
         // Render the line into a buffer so we can mirror it into the ring.
+        // The default format appends a trailing newline; strip it so each
+        // ring entry is a clean line (`/api/log` joins them with `\n` in the
+        // UI — keeping the trailing `\n` here would double-space every line).
         let mut s = String::new();
         let sw = Writer::new(&mut s);
         fmt.format_event(ctx, sw, event)?;
+        let s = s.trim_end_matches('\n');
         if !s.is_empty() {
             let mut r = self.ring.lock().unwrap();
-            r.push_back(s);
+            r.push_back(s.to_string());
             while r.len() > RING_SIZE {
                 r.pop_front();
             }
@@ -70,8 +75,8 @@ pub fn init() -> Ring {
     let ring: Ring = Arc::new(Mutex::new(VecDeque::with_capacity(RING_SIZE)));
     let ring2 = ring.clone();
     ONCE.call_once(move || {
-        let filter =
-            EnvFilter::try_from_env("RUST_LOG").unwrap_or_else(|_| EnvFilter::new("debug"));
+        let filter = EnvFilter::try_from_env("RUST_LOG")
+            .unwrap_or_else(|_| EnvFilter::new("filmfest=debug"));
         let ansi = std::io::stdout().is_terminal();
         let layer = tracing_subscriber::fmt::layer::<Registry>()
             .event_format(Tee { ring: ring2 })
