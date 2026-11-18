@@ -23,6 +23,7 @@ use jiff::civil::Date;
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::{FramedRead, LinesCodec};
+use tokio_util::sync::CancellationToken;
 use tokio_util::io::StreamReader;
 
 use crate::seed::acquire::{self, AcquireError, DownloadOpts};
@@ -116,6 +117,7 @@ struct FailureDetail {
 /// Run one full streaming seed ingest: resolve a date, stream the body
 /// through parse into the writer's load, then apply the diff. Returns the
 /// report; on failure, call [`record_failure`] to persist the run.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     client: &reqwest::Client,
     store: &Store,
@@ -124,6 +126,7 @@ pub async fn run(
     today: Date,
     opts: &DownloadOpts,
     max: Option<u64>,
+    token: &CancellationToken,
 ) -> Result<IngestReport, SeedStreamError> {
     let started = Timestamp::now();
     let plan = dates::plan_dates(requested, today);
@@ -163,7 +166,7 @@ pub async fn run(
 
     // Drive the pipeline. On return, `batch_tx` is dropped → the writer
     // sees end-of-stream and commits.
-    let stats = stream_rows(resolved.response, batch_tx, max).await?;
+    let stats = stream_rows(resolved.response, batch_tx, max, token).await?;
     let row_count = load_reply_rx
         .await
         .map_err(|e| SeedStreamError::Channel(e.to_string()))?
@@ -227,6 +230,7 @@ async fn stream_rows(
     resp: reqwest::Response,
     tx: mpsc::Sender<Vec<SeedRow>>,
     max: Option<u64>,
+    token: &CancellationToken,
 ) -> Result<StreamStats, StreamError> {
     // HTTP bytes → AsyncRead → gzip → line frames. Each stage pulls from
     // the next; a stalled writer back-pressures all the way to the socket.
@@ -244,6 +248,14 @@ async fn stream_rows(
     tracing::info!("seed stream starting");
     tokio::pin!(lines);
     while let Some(frame) = lines.next().await {
+        // Cancelled (SIGINT): stop pulling. Returning an error (not `Ok`) keeps
+        // the seed from applying its diff — so `seed_date` stays unset and the
+        // next startup re-seeds from scratch (the partial batch the writer
+        // committed is wiped by the re-seed's `DELETE FROM tmdb_seed_ids`).
+        if token.is_cancelled() {
+            tracing::info!(rows = total_lines, "seed stream cancelled");
+            return Err(StreamError("seed stream cancelled".into()));
+        }
         let line = frame.map_err(|e| StreamError(format!("line decode: {e}")))?;
         if line.is_empty() {
             continue;

@@ -81,7 +81,10 @@ async fn main() {
     );
     let state = web::AppState::new(daemon.clone(), ring, Arc::new(cfg));
     let daemon = state.daemon.clone();
-    tokio::spawn(daemon.startup());
+    // Track the startup task (runs the auto-seed, then spawns the auto-crawl) so
+    // shutdown can join it before closing the store — a SIGINT during the seed
+    // must not close the store out from under a still-streaming seed.
+    let startup = tokio::spawn(daemon.startup());
 
     let serve = web::run(state.clone());
     tokio::select! {
@@ -92,10 +95,11 @@ async fn main() {
             }
         }
         _ = shutdown::wait_for_signal() => {
-            // Cancel the in-flight crawl, then join it so its post-pool work
-            // (record the run row + persist the mode) finishes while the pool is
-            // still open; only then close the store within the budget.
+            // Cancel, then join the startup (seed) and crawl tasks so their
+            // post-run work (record the run row, persist the mode) finishes while
+            // the pool is still open; only then close the store within the budget.
             state.daemon.cancel_crawl();
+            let _ = startup.await;
             if let Some(h) = state.daemon.take_crawl_task() {
                 let _ = h.await;
             }

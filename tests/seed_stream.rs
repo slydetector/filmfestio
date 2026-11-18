@@ -13,6 +13,7 @@ use filmfest::seed::stream::{self, IngestReport, SeedStreamError, record_failure
 use filmfest::store::Store;
 use jiff::Timestamp;
 use jiff::civil::Date;
+use tokio_util::sync::CancellationToken;
 
 fn test_cfg(dir: &std::path::Path) -> Config {
     Config {
@@ -58,6 +59,7 @@ async fn run_seed(
         today,
         &DownloadOpts::immediate(),
         max,
+        &CancellationToken::new(),
     )
     .await
 }

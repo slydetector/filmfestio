@@ -520,6 +520,7 @@ impl Daemon {
             today,
             &DownloadOpts::production(),
             self.store.max_seed_records(),
+            &self.cancel,
         )
         .await;
 
@@ -559,6 +560,12 @@ impl Daemon {
                     Err(e) => tracing::error!(%e, "auto-seed failed"),
                 }
             }
+        }
+
+        // Cancelled mid-seed (SIGINT): don't kick off the auto-crawl.
+        if self.cancel.is_cancelled() {
+            tracing::info!("cancelled — skipping auto-crawl");
+            return;
         }
 
         // Auto-crawl on first startup: after the seed, if the corpus has no
