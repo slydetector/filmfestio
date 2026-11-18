@@ -1,0 +1,318 @@
+# M3 Increments — Steady-State CDC
+
+M3 is split into four reviewable increments. Each is independently buildable
+and testable, ends in a shippable state, and lists its own acceptance criteria
+(ACs). Increment ACs cite the milestone criteria (M3.1–M3.11, below) by number —
+the detail lives only here, not in `07_plan.md` (see the duplication rule there).
+The design is `05_phase2_cdc_design.md` (rewritten 2026-11-18): **Option B —
+unconditional full re-fetch** of every changed id.
+
+Shared: crate `filmfest`, edition `2024`, deps already present (M2). **No new
+crates** — CDC reuses `reqwest`, `sqlx`, `jiff`, `tokio`, `governor`, `redis`.
+**No schema change** — `app_state.cdc_*` and `tmdb_runs` (`window_start/end`,
+`deletions`, `deleted_ids`) are already in `migrations/0001_init.sql`.
+
+## M3 contract (milestone-level)
+
+**Goal:** `filmfestd` keeps the mirror current between re-seeds, using TMDB's
+change-data-capture endpoints. Daily, idempotent, self-healing (day-by-day
+catch-up works for years — verified retention ≥ 4 years), catches deletions
+(404 → delete), and needs **no full re-seed**. Built entirely on Phase 1/2
+machinery (token bucket, worker pool, writer, Valkey cache).
+
+**Strategy = Option B.** For every id in the enumerated window: one
+`detail + release_dates` call (the Phase 1 fetch path). `200 → upsert`,
+`404 → delete`. No per-movie-diff parsing, no key classification, no row
+materializer. (Rationale + the rejected alternatives: `05` §3.)
+
+**Scope = the union of I1–I4.** Module map: `cdc/enumerator` (I1), cache
+`Refresh` mode + `DeleteMovie` writer job + pool `delete_on_404` (I2), `cdc`
+pipeline + `state`/cursor (I3), scheduler + `Mode::Cdc` + config + web (I4).
+
+**Deletion model.** A deletion is a change event (TMDB emits
+`general/destroyed`), so a removed id appears in the changes stream and **404s
+on re-fetch**. The 404 is the single, authoritative deletion signal — no
+seed-diff, no official-export dependency. `tmdb_releases.movie_id … ON DELETE
+CASCADE`, so deleting a `tmdb_movies` row removes its release rows.
+
+**Cursor (the correctness core).** `app_state.cdc_cursor` = `YYYY-MM-DD` of
+the last day fully processed. Each run enumerates `(cursor, today]` one
+calendar day at a time (oldest first), re-fetches every id, and advances the
+cursor to `window_end` **only when the run completes without aborting**. Per-id
+`5xx` failures are counted + logged and do **not** block the advance (a rare
+transient miss; the movie re-fetches on its next change). A `401/403` (bad key)
+aborts the run → cursor untouched → the next run re-does the window (idempotent).
+
+**Milestone acceptance criteria (the contract).** Coarse statements only —
+operational detail lives in the increment ACs, which cite these by number.
+
+- M3.1 Build clean: release build, `cargo fmt --check`, clippy `-D warnings`,
+  all tests pass.
+- M3.2 Enumerator: a 1-day window pages `/3/movie/changes` to completion and
+  returns a deduped id list; a `(cursor, today]` range is the oldest-first
+  concatenation of per-day lists, deduped; `limit` bounds; `dry-run` reports
+  the count without touching the detail endpoint; a `422` (> 14 days) is a
+  clear error, not a silent empty.
+- M3.3 Cache `Refresh` mode: a 200 overwrites the entry (write-through); a 404
+  `DEL`s the entry (subsequent read is a miss). Crawl's `readwrite` behavior is
+  unchanged (regression).
+- M3.4 A 404 in a CDC run deletes the `tmdb_movies` row (cascades to
+  `tmdb_releases`) and removes the cache entry; deleting an absent id is a
+  no-op (idempotent).
+- M3.5 A CDC run re-fetches every enumerated id unconditionally: `200 → upsert`
+  (`updated_by='cdc'`), `404 → delete`, `429/5xx → backoff`, `401/403 → abort`.
+- M3.6 The cursor advances to `window_end` only on a completed (non-aborted)
+  run; a failed/aborted run leaves it untouched (the next run re-does the
+  window).
+- M3.7 A CDC run records a `tmdb_runs` row (`kind='cdc'`) with
+  `window_start`/`window_end`, `ids`, `upserts`, `deletions`, `deleted_ids`,
+  `not_found`, `failures`, `duration_ms`, `detail`; `app_state.cdc_*` rollups
+  set on success.
+- M3.8 The scheduler fires daily at `FILMFEST_CDC_TIME` (default 08:30 UTC); a
+  missed fire just widens the catch-up window (day-by-day); firing more often
+  is safe (idempotent).
+- M3.9 `Mode::Cdc` is single-flight (a second `force-cdc` while Cdc → 409;
+  Paused blocks it); `POST /api/actions/force-cdc` (`limit`, `dry-run`);
+  `/api/status` exposes the cdc cursor + days of lag + last-run summary;
+  `/api/runs?kind=cdc`.
+- M3.10 Catch-up: an N-day gap (old cursor) is processed as N sequential 1-day
+  windows, oldest first, and converges (all ids upserted/deleted, cursor
+  advances to today).
+- M3.11 Full M3 pass: every M3 criterion in `07_plan.md` re-verified
+  end-to-end (the README lists the exact command per criterion).
+
+---
+
+## I1 — CDC enumerator (the changes stream)
+
+**Purpose:** the CDC "planner" — but it reads the **API**, not the DB. Page
+`/3/movie/changes?start_date=D&end_date=D` for each day in `(cursor, today]`
+(oldest first), return a deduped id list + the window bounds. No writer or pool
+changes. Pure API paging + a day loop, testable against a stub.
+
+**Files:** `src/tmdb.rs` (a `TmdbClient::changes_day` method), `src/cdc/mod.rs`
+(the `enumerate` day-loop), tests in `tests/cdc_enumerator.rs` (stub HTTP, reuse
+the shared `Stub`).
+
+**Design**
+
+- *Client* — `TmdbClient::changes_day(date: &str) -> Result<Vec<i64>, TmdbError>`:
+  page `GET /movie/changes?language=en-US&include_image_language=null&start_date=D&end_date=D&page=N`
+  until `page == total_pages`, collecting `results[].id`. Dedupe within the day.
+  Each page is an API call → paced through the shared token bucket (there are
+  only ~100 pages/day). A non-2xx other than the handled set classifies as
+  `TmdbError` (a `422` → a clear `InvalidRange` variant, not a silent empty).
+- *Day loop* — `enumerate(client, cursor: &str, today: &str, opts)
+  -> Result<EnumResult, …>`: for `D` in `cursor+1 ..= today` (oldest first),
+  `changes_day(D)`; concatenate (preserving day order) + dedupe across days
+  (an id changed on two days is fetched once). `opts.limit` caps the final list;
+  `opts.dry_run` returns the count only (no ids, no detail endpoint).
+  `EnumResult { ids, total, pages, window_start, window_end, dry_run }`.
+- *Cursor read* — `cursor` comes from `app_state.cdc_cursor`; if `NULL` (no
+  bootstrap/crawl yet) → a clear error ("run a crawl before cdc"), the day loop
+  never starts.
+- The id list is the CDC's `total` (for progress/ETA), materialized like M2's
+  plan list (a `Vec<i64>`, ~10k entries ≈ a few MB).
+
+**Acceptance criteria**
+
+- I1.1 Stub `changes_day` for a day spanning 2.5 pages (250 ids) → all 250
+  deduped ids, pages fetched until `total_pages`. *(M3.2)*
+- I1.2 Stub a 3-day range (`cursor = D-3`, `today = D`) → the concat of
+  `D-2`, `D-1`, `D`'s ids, deduped, oldest-first (`D-2`'s ids before `D-1`'s
+  before `D`'s). *(M3.2, M3.10)*
+- I1.3 Stub `422` (a > 14-day single window) → a clear `TmdbError::InvalidRange`,
+  not an empty list. *(M3.2)*
+- I1.4 `limit 50` → 50 ids; `dry-run` → the count, with **zero** detail-endpoint
+  calls (the enumerator only calls `/movie/changes`). *(M3.2)*
+- I1.5 `cdc_cursor` is `NULL` → a clear "run a crawl before cdc" error; the day
+  loop does not start. *(M3.6)*
+
+---
+
+## I2 — Cache `Refresh` mode + `DeleteMovie` writer job + pool `delete_on_404`
+
+**Purpose:** the write-path changes for CDC. (1) A `Refresh` cache mode
+(bypass the read; on 200 overwrite, on 404 `DEL`) so a CDC re-fetch self-heals
+the cache. (2) A `DeleteMovie` writer job (a 404 deletes the row). (3) The pool
+learns `delete_on_404` (CDC: 404 → delete; crawl: 404 → no write, unchanged).
+No pipeline wiring yet.
+
+**Files:** `src/cache/mod.rs` (`CacheMode::Refresh`, `MovieCache::delete`),
+`src/cache/valkey.rs` (`delete` impl), `src/store/writer.rs`
+(`WriteJob::DeleteMovie` + handler), `src/crawl/pool.rs` (`PoolConfig.delete_on_404`
++ a `deletions` counter on `CrawlProgress`), tests in `tests/tmdb_cache.rs` and
+`tests/crawl_pool.rs`.
+
+**Design**
+
+- *`CacheMode::Refresh`* — a new variant. In `CachingSource::movie`, **skip the
+  read** (a hit would be stale — the id changed), then `inner.movie_body(id)`:
+  on `Ok(body)` → `cache.put(id, body)` (overwrite, best-effort) →
+  `parse_movie(&body)`; on `Err(NotFound{id})` → `cache.delete(id)` (best-effort)
+  → return `NotFound{id}` (so the pool deletes). Pacing is unchanged (the origin
+  is paced; there is never a cache read to skip). The mode is the fixed CDC
+  mode (not a per-run choice).
+- *`MovieCache::delete`* — `async fn delete(&self, id: i64) -> Result<(),
+  CacheError>`; the Valkey impl is `DEL filmfest:movie:{id}` (the existing key
+  scheme). A `DEL` of an absent key is a no-op.
+- *`WriteJob::DeleteMovie { id, reply }`* + handler: `DELETE FROM tmdb_movies
+  WHERE id=?` (cascades to `tmdb_releases`); reply the rows deleted (0 or 1).
+  One committed transaction (or a single statement; the writer stays the only
+  write path).
+- *Pool `delete_on_404`* — a `PoolConfig` field (default `false`, so the crawl
+  is unchanged). When `true` (CDC), a 404 sends `DeleteMovie{id}` to the
+  writer and counts a **deletion** (a new `CrawlProgress` counter), not a
+  `not_found`. When `false` (crawl), a 404 writes nothing and counts
+  `not_found` (existing behavior — regression). A 404 never retries in either
+  mode.
+
+**Acceptance criteria**
+
+- I2.1 `Refresh`: a 200 stores the fresh body, **overwriting** a prior entry; a
+  following `get` returns the new body (asserted by counting stub hits: the
+  stored value is the latest response, and the read was bypassed on the
+  refresh). *(M3.3)*
+- I2.2 `Refresh`: a 404 `DEL`s the entry; a following `get` is `None`. *(M3.3)*
+- I2.3 `readwrite` (crawl) regression: a hit serves from the cache (zero stub
+  hit), a miss fetches + stores. *(M3.3)*
+- I2.4 `DeleteMovie`: deleting a present id removes the `tmdb_movies` row **and**
+  its `tmdb_releases` rows (cascade); deleting an absent id → 0 rows (idempotent).
+  *(M3.4)*
+- I2.5 Pool `delete_on_404=true`: stub 404 → a `DeleteMovie` reaches the writer
+  (row gone), counted as a deletion, no retry. `delete_on_404=false`: stub 404 →
+  no write, counted `not_found` (regression). *(M3.5, M3.4)*
+
+---
+
+## I3 — CDC pipeline: enumerate → re-fetch → upsert/delete → advance cursor
+
+**Purpose:** wire I1 + I2 into a `run_cdc` that mirrors `run_crawl`. This is the
+core: enumerate the window, re-fetch every id through a `Refresh` source,
+upsert/delete, then advance the cursor + record the run — atomically, only on a
+completed (non-aborted) run. M3's correctness core.
+
+**Files:** `src/cdc/mod.rs` (the `run` orchestration + `CdcReport`),
+`src/state.rs` (`run_cdc` + `record_cdc` + a `finish_cdc_failed`),
+`src/store/mod.rs` (`get_cdc_cursor` / `set_cdc_cursor`), tests in
+`tests/cdc_pipeline.rs` (stub HTTP + a real writer over temp SQLite).
+
+**Design**
+
+- *Report* — `CdcReport { window_start, window_end, ids, upserts, deletions,
+  deleted_sample, not_found, failures, duration_ms, aborted }` — the single
+  source for the run row, logs, and the API response (mirrors `CrawlReport`).
+- *`run_cdc(limit)`* (caller has called `begin_cdc`): (1) read `cdc_cursor`
+  (`NULL` → `CdcRunError::NoCursor`); (2) `validate_key` (fail fast); (3)
+  `enumerate` (I1) → id list + `window_start`/`window_end`; (4) build the
+  source in **`Refresh`** mode (the CDC cache mode is fixed — `Refresh` — not a
+  per-run choice; a `Readwrite`-style hit-serve would be stale); (5) run the
+  pool (I5-style) over the list with `delete_on_404=true`; (6) build the
+  `CdcReport`; (7) if the run **completed without aborting**, atomically
+  `set_cdc_cursor(window_end)` + the `tmdb_runs` row + `app_state.cdc_*`
+  rollups; on an abort (bad key, run error), record the run row `status='failed'`
+  and leave the cursor; (8) return to `Steady`.
+- *Cursor advance* — `UPDATE app_state SET cdc_cursor=? … WHERE id=1` in the
+  **same transaction** as the `tmdb_runs` insert + `cdc_last_run_*` rollups
+  (one commit). Advanced only when `!aborted`. A crash/kill before the commit →
+  cursor unchanged → the next run re-enumerates the same window (idempotent
+  upserts + idempotent deletes).
+- *Progress* — the pool's `CrawlProgress` now carries `deletions`; the time-based
+  log ticker (reused from M2, `FILMFEST_TMDB_PROGRESS_INTERVAL_SECS`) samples
+  `done/total (pct) rate eta upserts=N deletions=N failed=N` and a final summary
+  line. `not_found` is unused in CDC (a 404 is a deletion); it stays in the
+  struct for the crawl.
+- *Dry-run* — `enumerate(dry_run=true)` returns per-day counts + the id total;
+  `run_cdc` returns before the pool (no fetch, no cursor, no run row). The
+  `force-cdc` dry-run also reports the would-be 404 set is **not** known until
+  the fetch (the 404 list is only known after re-fetching); dry-run reports
+  enumeration counts only.
+
+**Acceptance criteria**
+
+- I3.1 Stub 3 ids (2 return 200, 1 returns 404) → 2 upserted
+  (`updated_by='cdc'`), 1 deleted, a `tmdb_runs` row `kind='cdc'` with the right
+  `ids/upserts/deletions`, `app_state.cdc_cursor` advanced to `window_end`.
+  *(M3.5, M3.7)*
+- I3.2 Stub 401 on the first request → the run aborts; the run row
+  `status='failed'`; `cdc_cursor` **unchanged** (a restart re-runs the window).
+  *(M3.6, M3.7)*
+- I3.3 Cursor 3 days old → the run processes 3 sequential 1-day windows,
+  upserts/deletes all, cursor → today. *(M3.10)*
+- I3.4 With the progress interval short, the run logs a
+  `cdc in progress: done/total (pct) rate eta upserts=… deletions=… failed=…`
+  line per tick + a final summary; `0` disables the ticker. *(M3.7)*
+- I3.5 `force-cdc` `dry-run` → enumerates, returns per-day counts + total,
+  writes nothing (no cursor change, no run row, no detail fetch). *(M3.9)*
+
+---
+
+## I4 — Scheduler, `Mode::Cdc`, config, and web surface
+
+**Purpose:** the daemon integration: the daily scheduler, the `Mode::Cdc` state
+(single-flight), the `FILMFEST_CDC_*` config keys, and the API/UI surface. M3
+complete.
+
+**Files:** `src/state.rs` (`Mode::Cdc` + `begin_cdc`/`end_cdc` + `spawn_cdc` +
+the scheduler task), `src/config.rs` (a `CdcConfig` + the four env keys),
+`src/web/api.rs` (`force-cdc` + the cdc block in `/api/status`),
+`src/web/ui.rs` (the cdc block in the dashboard), `src/main.rs` (spawn the
+scheduler when `FILMFEST_CDC_ENABLED`).
+
+**Design**
+
+- *`Mode::Cdc`* — a new variant (distinct from `Crawl`). Transitions:
+  Steady→Cdc→Steady; single-flight (a second `force-cdc` while Cdc, or a
+  scheduler fire while Cdc, → 409 / skipped). Paused blocks a new cdc.
+  `begin_cdc` is the atomic Steady→Cdc (mirrors `begin_crawl`).
+- *Config* — `FILMFEST_CDC_ENABLED` (default `false`), `FILMFEST_CDC_TIME`
+  (default `08:30`), `FILMFEST_CDC_RATE` (default `15`), `FILMFEST_CDC_WORKERS`
+  (default `8`). A `CdcConfig` struct (mirrors `CrawlConfig`). Parsed + validated
+  in `Config::from_env`.
+- *Scheduler* — when `FILMFEST_CDC_ENABLED=true`, `main` spawns a `tokio` task
+  that, on a `tokio::time::interval` aligned to `FILMFEST_CDC_TIME` (UTC),
+  attempts a cdc run: `begin_cdc` → on `Err(current)` skip the fire (already
+  Cdc/Paused) → on `Ok`, `run_cdc` (I3) → `end_cdc`. A missed fire is not
+  special-cased — the next fire's enumerator just widens the `(cursor, today]`
+  window (catch-up). Firing more often is safe (idempotent). The scheduler task
+  is joined on shutdown (like the crawl/seed tasks, M2.I9).
+- *Web* — `POST /api/actions/force-cdc` (body `{ "limit": N?, "dry_run": bool? }`);
+  409 while Cdc/Paused. `GET /api/status` gains a `cdc` block
+  (`{ cursor, days_of_lag, last_run: { at, status, ids, upserts, deletions, failures } }`);
+  `days_of_lag = today - cursor` (a date diff; `null` cursor → `null`).
+  `GET /api/runs?kind=cdc` returns cdc run rows (the existing `runs` handler
+  already filters by `kind`).
+
+**Acceptance criteria**
+
+- I4.1 `FILMFEST_CDC_ENABLED=true` + a near fire time → a fire starts a
+  `Mode::Cdc` run, completes, returns to Steady; a second concurrent fire is
+  skipped (single-flight). *(M3.8)*
+- I4.2 `force-cdc` while Cdc → 409; while Paused → 409; while Steady → starts a
+  run. *(M3.9)*
+- I4.3 `/api/status` reports the cdc `cursor`, `days_of_lag`, and the last cdc
+  run summary (at/status/ids/upserts/deletions). *(M3.9)*
+- I4.4 `/api/runs?kind=cdc` returns the cdc run rows (and excludes crawl/seed
+  rows). *(M3.9)*
+- I4.5 Config: all four `FILMFEST_CDC_*` keys parse with their defaults; a bad
+  value (e.g. `FILMFEST_CDC_TIME=25:00`) → a clear parse error. *(M3.1)*
+- I4.6 Full M3 pass: every M3 criterion in `07_plan.md` re-verified end-to-end
+  (README lists the exact command per criterion). *(M3.11)*
+
+---
+
+## Definition of done (applies to every increment)
+
+- `make check` (fmt check + clippy `-D warnings` + all tests) passes at each
+  increment's merge; no `unwrap()`/`expect()` outside tests (except the
+  established `Mutex::lock()` and closed-store `expect`, per M1/M2).
+- Public items in the lib carry doc comments; new errors are `thiserror` types
+  with a human-readable message (the ones users see in UI/logs).
+- Every AC above has a corresponding automated test, or is explicitly a manual
+  check recorded in the README with the exact commands.
+- The increment's README section: how to run it, how to prove each AC.
+- No dead code carried forward (each increment's surface is used by a later
+  increment or by tests).
+- The M2 streaming invariant (M2.12) still holds: no new full-corpus
+  materialization; the only unbounded growth is the id list per window (~10k
+  i64s) + one bounded write queue + a bounded number of in-flight responses.
