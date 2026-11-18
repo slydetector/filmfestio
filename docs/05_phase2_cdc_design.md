@@ -110,18 +110,20 @@ semantics depend on the run mode:
 | Mode | Read | Write | Rationale |
 | --- | --- | --- | --- |
 | `crawl` | **authoritative** — `get` hit → serve from cache, no TMDB call | store on miss | Crawl is the bulk load; hits are the point. |
-| `cdc` | **bypass** — always fetch from TMDB (a hit would be stale; the id changed) | **overwrite** with the fresh body (write-through) | CDC exists to pull the *new* data; writing it through keeps AIOStreams' reads fresh and self-heals the cache. |
+| `cdc` | **bypass** — always fetch from TMDB (a hit would be stale; the id changed) | **overwrite** on 200 (write-through); **delete** the entry on 404 | CDC exists to pull the *new* data; writing it through keeps AIOStreams' reads fresh and self-heals the cache. A 404 means the movie is gone, so its cached body is stale and is removed. |
 
 Implementation: the TMDB fetch layer takes a cache mode — `Authoritative`
-(crawl: hit → serve) vs `Refresh` (cdc: skip the read, fetch, overwrite).
-Both modes write to the same key (same URL), so a CDC refresh updates the
-exact entry a subsequent crawl/AIOStreams read would use. No schema change;
-one flag on the fetch path.
+(crawl: hit → serve) vs `Refresh` (cdc: skip the read, then on the response:
+200 → overwrite the entry, 404 → `DEL` the entry). Both modes act on the same
+key (same URL), so a CDC refresh updates — or, on deletion, removes — the exact
+entry a subsequent crawl/AIOStreams read would use. No schema change; one flag
+on the fetch path.
 
 ## 7. Deletions
 
 `404` on the detail fetch → `DELETE FROM tmdb_movies WHERE movie_id=?`
-(cascades to `tmdb_releases`, `tmdb_fetch_failures`). A deletion is a change
+(cascades to `tmdb_releases`, `tmdb_fetch_failures`) **and** `DEL` the cache
+entry for that URL (§6). A deletion is a change
 event (TMDB emits `general/destroyed`), so a removed id appears in the
 changes stream and 404s on re-fetch — the 404 path catches **all** deletions.
 Logged per run in `tmdb_runs` (count + sample ids). No export, no seed-diff.
