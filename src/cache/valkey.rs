@@ -72,4 +72,15 @@ impl MovieCache for ValkeyCache {
             .map_err(|e| CacheError::Io(e.to_string()))?;
         Ok(())
     }
+
+    async fn delete(&self, id: i64) -> Result<(), CacheError> {
+        let key = key_for(id);
+        let mut conn = self.conn.clone();
+        let _: () = redis::cmd("DEL")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| CacheError::Io(e.to_string()))?;
+        Ok(())
+    }
 }

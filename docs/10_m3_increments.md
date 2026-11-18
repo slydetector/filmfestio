@@ -26,8 +26,9 @@ machinery (token bucket, worker pool, writer, Valkey cache).
 materializer. (Rationale + the rejected alternatives: `05` §3.)
 
 **Scope = the union of I1–I4.** Module map: `cdc/enumerator` (I1), cache
-`Refresh` mode + `DeleteMovie` writer job + pool `delete_on_404` (I2), `cdc`
-pipeline + `state`/cursor (I3), scheduler + `Mode::Cdc` + config + web (I4).
+on/off cleanup (I2.0) + `Refresh` mode + `DeleteMovie` writer job + pool
+`delete_on_404` (I2), `cdc` pipeline + `state`/cursor (I3), scheduler +
+`Mode::Cdc` + config + web (I4).
 
 **Deletion model.** A deletion is a change event (TMDB emits
 `general/destroyed`), so a removed id appears in the changes stream and **404s
@@ -157,6 +158,55 @@ the shared `Stub`).
 
 ---
 
+## I2.0 — Pre-I2 cleanup: cache on/off (drop the mode knob)
+
+**Purpose:** the cache is a *performance* layer (a write-through speedup of
+TMDB fetches), not the *data store* (that's SQLite). So the only behavior that
+matters for the crawl is `readwrite`; `Refresh` (CDC) is added in I2.
+`readonly` and `airgapped` map to no lifecycle step and go. A small M2-touching
+refactor that I2 builds on. Done *before* I2.
+
+**The new model** (the mode is **derived** — pipeline + URL presence — not
+configured):
+
+| `FILMFEST_TMDB_CACHE_URL` | Crawl | CDC |
+|---|---|---|
+| **absent** | API directly | API directly (no self-heal) |
+| **present** | `readwrite` | `Refresh` (I2) |
+
+**Files:** `src/cache/mod.rs` (`CacheMode` → `readwrite` only), `src/config.rs`
+(drop `FILMFEST_TMDB_CACHE`/`cache_mode`; `cache_url` is the toggle),
+`src/state.rs` (`build_source` derives the mode + connects the cache only when
+the URL is set), `src/tmdb.rs` (drop `NotCached`), `src/crawl/pool.rs` (drop the
+`NotCached`→`not_found` mapping).
+
+**Design**
+
+- *`CacheMode` → `readwrite` only* — drop `Off`/`ReadOnly`/`Airgapped`. "Off"
+is no longer an enum value — it's `cache: None`. When `cache` is `None`,
+`readwrite` degenerates to plain API (no read/store). `parse` accepts only
+`readwrite` (the default); `refresh` is added in I2.
+- *Config* — drop `FILMFEST_TMDB_CACHE` and `cache_mode`. The presence of
+  `FILMFEST_TMDB_CACHE_URL` is the on/off toggle (`cache_url: Option<String>`).
+- *`build_source`* — derives the mode from the pipeline (crawl→`readwrite`;
+cdc→`refresh`, once I2 lands) and connects the cache only when the URL is set.
+- *`NotCached`* — removed (it was `airgapped`-only); the crawl's `not_found`
+counter counts real 404s only.
+- *Offline note* — with `airgapped` gone, an offline run (no API) with the
+  cache on gets failed fetches (not `NotCached` skips). Acceptable: offline
+  means don't crawl/CDC; the existing corpus (SQLite + cache) remains.
+
+**Acceptance criteria**
+
+- I2.0.1 `FILMFEST_TMDB_CACHE` removed; `cache_url` is the toggle; a run with
+  the URL absent uses no cache (plain API). *(M3.1)*
+- I2.0.2 `readwrite` regression: a hit serves from the cache (zero API call),
+  a miss fetches + stores. *(M3.3)*
+- I2.0.3 `readonly`/`airgapped` gone from `CacheMode`/`parse`; no `NotCached`
+  path remains. *(M3.1)*
+
+---
+
 ## I2 — Cache `Refresh` mode + `DeleteMovie` writer job + pool `delete_on_404`
 
 **Purpose:** the write-path changes for CDC. (1) A `Refresh` cache mode
@@ -165,15 +215,17 @@ the cache. (2) A `DeleteMovie` writer job (a 404 deletes the row). (3) The pool
 learns `delete_on_404` (CDC: 404 → delete; crawl: 404 → no write, unchanged).
 No pipeline wiring yet.
 
-**Files:** `src/cache/mod.rs` (`CacheMode::Refresh`, `MovieCache::delete`),
-`src/cache/valkey.rs` (`delete` impl), `src/store/writer.rs`
+**Files:** `src/cache/mod.rs` (`CacheMode::Refresh` + its `movie` branch,
+`MovieCache::delete`), `src/cache/valkey.rs` (`delete` impl),
+`src/store/writer.rs`
 (`WriteJob::DeleteMovie` + handler), `src/crawl/pool.rs` (`PoolConfig.delete_on_404`
 + a `deletions` counter on `CrawlProgress`), tests in `tests/tmdb_cache.rs` and
 `tests/crawl_pool.rs`.
 
 **Design**
 
-- *`CacheMode::Refresh`* — a new variant. In `CachingSource::movie`, **skip the
+- *`CacheMode::Refresh`* — a new variant (the I2.0 cleanup leaves only
+  `readwrite`; this adds `refresh`). In `CachingSource::movie`, **skip the
   read** (a hit would be stale — the id changed), then `inner.movie_body(id)`:
   on `Ok(body)` → `cache.put(id, body)` (overwrite, best-effort) →
   `parse_movie(&body)`; on `Err(NotFound{id})` → `cache.delete(id)` (best-effort)

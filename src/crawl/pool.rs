@@ -26,6 +26,9 @@ pub struct PoolConfig {
     pub retries: u32,
     /// Exponential backoff base: 1x, 2x, 4x, … capped at 16x (prod 1s).
     pub backoff_base: Duration,
+    /// CDC: a 404 deletes the movie row (a deletion), not a `not_found`. The
+    /// crawl leaves it `false` (a 404 writes nothing).
+    pub delete_on_404: bool,
 }
 
 impl PoolConfig {
@@ -35,6 +38,7 @@ impl PoolConfig {
             workers: 24,
             retries: 5,
             backoff_base: Duration::from_secs(1),
+            delete_on_404: false,
         }
     }
 }
@@ -53,6 +57,7 @@ pub struct CrawlProgress {
     total: AtomicU64,
     ok: AtomicU64,
     not_found: AtomicU64,
+    deletions: AtomicU64,
     failed: AtomicU64,
     /// 429 rate-limit responses observed (retried); does not bump `done`.
     rate_limited: AtomicU64,
@@ -66,6 +71,7 @@ impl CrawlProgress {
             total: AtomicU64::new(total),
             ok: AtomicU64::new(0),
             not_found: AtomicU64::new(0),
+            deletions: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             rate_limited: AtomicU64::new(0),
             started_millis: AtomicI64::new(Timestamp::now().as_millisecond()),
@@ -82,6 +88,9 @@ impl CrawlProgress {
     }
     pub fn not_found(&self) -> u64 {
         self.not_found.load(Ordering::Relaxed)
+    }
+    pub fn deletions(&self) -> u64 {
+        self.deletions.load(Ordering::Relaxed)
     }
     pub fn failed(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
@@ -185,9 +194,10 @@ pub fn progress_line(
     let batch = avg_batch.map_or("0.0".to_string(), |b| format!("{b:.1}"));
     let cache = cache_hit.map_or("0.0".to_string(), |c| format!("{c:.1}"));
     format!(
-        "crawl in progress: {done}/{total} ({pct}%) rate={rate:.1}/s eta={eta_h} ok={} not_found={} failed={} rate_limited={} batch_size={batch} cache_hit={cache}%",
+        "crawl in progress: {done}/{total} ({pct}%) rate={rate:.1}/s eta={eta_h} ok={} not_found={} deletions={} failed={} rate_limited={} batch_size={batch} cache_hit={cache}%",
         p.ok(),
         p.not_found(),
+        p.deletions(),
         p.failed(),
         p.rate_limited()
     )
@@ -206,14 +216,25 @@ async fn fetch_and_write<S: TmdbSource>(
 ) -> Result<(), TmdbError> {
     let payload = match fetch_with_retry(id, client, cfg, progress, token).await {
         Ok(p) => p,
-        // 404: no write, no retry — the id stays unfetched.
+        // 404: no retry. CDC deletes the row (a deletion); the crawl writes
+        // nothing (counted not_found).
         Err(TmdbError::NotFound { .. }) => {
-            progress.bump(&progress.not_found);
-            return Ok(());
-        }
-        // `airgapped` mode: not cached, no fetch — no write, counted not_found.
-        Err(TmdbError::NotCached { .. }) => {
-            progress.bump(&progress.not_found);
+            if cfg.delete_on_404 {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let sent = writer_tx
+                    .send(WriteJob::DeleteMovie {
+                        id,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .is_ok();
+                match (sent, reply_rx.await) {
+                    (true, Ok(Ok(_rows))) => progress.bump(&progress.deletions),
+                    _ => progress.bump(&progress.failed),
+                }
+            } else {
+                progress.bump(&progress.not_found);
+            }
             return Ok(());
         }
         // 401/403: bad key — abort the whole run.

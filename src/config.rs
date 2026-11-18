@@ -14,12 +14,11 @@
 //! | `FILMFEST_TMDB_CRAWL_LIMIT`  | (unset = all) | Dev/testing: cap items crawled per run (overrides per-run `limit` only if that is absent) |
 //! | `FILMFEST_WRITE_BATCH`       | `100`         | Writer: max movies per SQLite transaction (deliberate buffer, committed together) |
 //! | `FILMFEST_WRITE_BATCH_IDLE_MS` | `5`         | Writer: flush a partial batch after this much idle time (so slow tails don't stall) |
+//! | `FILMFEST_TMDB_CACHE_URL`  | (unset = off) | TMDB response cache (Valkey) URL — its **presence** turns the cache on |
 //!
 //! Logging: `RUST_LOG` only (default `filmfest=debug`) — no project-specific variable.
 
 use std::path::PathBuf;
-
-use crate::cache::CacheMode;
 
 #[derive(Debug)]
 pub struct Config {
@@ -50,12 +49,10 @@ pub struct Config {
     /// of the crawl doesn't stall waiting for a full batch).
     pub write_batch_idle_ms: u64,
 
-    // Response cache (M2.I7).
-    /// Default cache mode: `off` | `auto` | `only`. A per-run `cache` (from
-    /// `start-crawl`) takes precedence when present.
-    pub tmdb_cache_mode: CacheMode,
-    /// Valkey URL for the response cache (used by auto/only).
-    pub tmdb_cache_url: String,
+    // Response cache.
+    /// Valkey URL for the TMDB response cache. **Presence** turns the cache on
+    /// (`readwrite` for the crawl, `refresh` for CDC); `None` = off (plain API).
+    pub tmdb_cache_url: Option<String>,
 }
 
 type Lookup = dyn Fn(&str) -> Option<String>;
@@ -83,18 +80,7 @@ impl Config {
         let tmdb_crawl_limit = parse_opt_u64(look, "FILMFEST_TMDB_CRAWL_LIMIT")?;
         let write_batch = parse_usize(look, "FILMFEST_WRITE_BATCH", 100)?;
         let write_batch_idle_ms = parse_u64(look, "FILMFEST_WRITE_BATCH_IDLE_MS", 5)?;
-        let tmdb_cache_mode = look("FILMFEST_TMDB_CACHE")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .map_or(Ok(CacheMode::Off), |v| {
-                CacheMode::parse(&v).ok_or_else(|| {
-                    format!(
-                        "FILMFEST_TMDB_CACHE must be off|readwrite|readonly|airgapped, got {v:?}"
-                    )
-                })
-            })?;
-        let tmdb_cache_url =
-            look("FILMFEST_TMDB_CACHE_URL").unwrap_or_else(|| "redis://127.0.0.1:6379/0".into());
+        let tmdb_cache_url = parse_opt_string(look, "FILMFEST_TMDB_CACHE_URL");
 
         Ok(Self {
             tmdb_api_key,
@@ -109,7 +95,6 @@ impl Config {
             tmdb_crawl_limit,
             write_batch,
             write_batch_idle_ms,
-            tmdb_cache_mode,
             tmdb_cache_url,
         })
     }
@@ -134,8 +119,7 @@ impl Default for Config {
             tmdb_crawl_limit: None,
             write_batch: 1,
             write_batch_idle_ms: 0,
-            tmdb_cache_mode: CacheMode::default(),
-            tmdb_cache_url: "redis://127.0.0.1:6379/0".into(),
+            tmdb_cache_url: None,
         }
     }
 }
@@ -151,6 +135,13 @@ fn parse_opt_u64(look: &Lookup, key: &str) -> Result<Option<u64>, String> {
         .parse::<u64>()
         .map(Some)
         .map_err(|_| format!("{key} must be a positive integer record count, got `{v}`"))
+}
+
+/// A string var: `None` when absent or blank (e.g. the cache-URL toggle).
+fn parse_opt_string(look: &Lookup, key: &str) -> Option<String> {
+    look(key)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn parse_u16(look: &Lookup, key: &str, default: u16) -> Result<u16, String> {
@@ -287,8 +278,7 @@ mod tests {
         assert_eq!(c.tmdb_crawl_limit, None);
         assert_eq!(c.write_batch, 100);
         assert_eq!(c.write_batch_idle_ms, 5);
-        assert_eq!(c.tmdb_cache_mode, CacheMode::Off);
-        assert_eq!(c.tmdb_cache_url, "redis://127.0.0.1:6379/0");
+        assert_eq!(c.tmdb_cache_url, None);
     }
 
     #[test]
@@ -302,7 +292,6 @@ mod tests {
             ("FILMFEST_TMDB_CRAWL_LIMIT", "500"),
             ("FILMFEST_WRITE_BATCH", "50"),
             ("FILMFEST_WRITE_BATCH_IDLE_MS", "20"),
-            ("FILMFEST_TMDB_CACHE", "readwrite"),
             ("FILMFEST_TMDB_CACHE_URL", "redis://valkey:6379/0"),
         ])
         .unwrap();
@@ -313,19 +302,12 @@ mod tests {
         assert_eq!(c.tmdb_crawl_limit, Some(500));
         assert_eq!(c.write_batch, 50);
         assert_eq!(c.write_batch_idle_ms, 20);
-        assert_eq!(c.tmdb_cache_mode, CacheMode::ReadWrite);
-        assert_eq!(c.tmdb_cache_url, "redis://valkey:6379/0");
+        assert_eq!(c.tmdb_cache_url, Some("redis://valkey:6379/0".into()));
     }
 
     #[test]
     fn bad_crawl_rps_fails() {
         let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_TMDB_RPS_LIMIT", "many")]).unwrap_err();
         assert!(e.contains("FILMFEST_TMDB_RPS_LIMIT"), "{e}");
-    }
-
-    #[test]
-    fn bad_cache_mode_fails() {
-        let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_TMDB_CACHE", "maybe")]).unwrap_err();
-        assert!(e.contains("FILMFEST_TMDB_CACHE"), "{e}");
     }
 }

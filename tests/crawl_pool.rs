@@ -48,6 +48,7 @@ fn cfg_test() -> PoolConfig {
         workers: 8,
         retries: 3,
         backoff_base: Duration::from_millis(5),
+        delete_on_404: false,
     }
 }
 
@@ -120,6 +121,40 @@ async fn fetch_404_writes_nothing_and_does_not_retry() {
 
     assert_eq!(movie_count(&s, MOVIE_ID).await, 0, "no row on 404");
     assert_eq!(progress.not_found(), 1);
+    s.close().await.unwrap();
+}
+
+/// With `delete_on_404` (CDC), a 404 deletes an existing row (a deletion),
+/// not a `not_found`.
+#[tokio::test]
+async fn fetch_404_deletes_row_when_delete_on_404() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store_in(dir.path()).await;
+    let stub = Stub::spawn().await;
+    // A 200 (first run → upsert), then a 404 (second run → delete).
+    stub.set(
+        &path_for(MOVIE_ID),
+        vec![resp(200, FIXTURE.as_bytes()), resp(404, b"{}")],
+    )
+    .await;
+    let cfg_delete = PoolConfig {
+        workers: 8,
+        retries: 3,
+        backoff_base: Duration::from_millis(5),
+        delete_on_404: true,
+    };
+    let (res, _) = run(&s, &stub, vec![MOVIE_ID], &cfg_test()).await; // 200 → upsert
+    res.unwrap();
+    assert_eq!(movie_count(&s, MOVIE_ID).await, 1, "seeded a row");
+    let (res, progress) = run(&s, &stub, vec![MOVIE_ID], &cfg_delete).await; // 404 → delete
+    res.unwrap();
+    assert_eq!(movie_count(&s, MOVIE_ID).await, 0, "404 deleted the row");
+    assert_eq!(progress.deletions(), 1);
+    assert_eq!(
+        progress.not_found(),
+        0,
+        "a CDC 404 is a deletion, not not_found"
+    );
     s.close().await.unwrap();
 }
 
@@ -321,7 +356,7 @@ async fn progress_line_format() {
     assert!(line.contains("rate="), "{line}");
     assert!(line.contains("eta="), "{line}");
     assert!(
-        line.contains("ok=0 not_found=0 failed=0 rate_limited=0"),
+        line.contains("ok=0 not_found=0 deletions=0 failed=0 rate_limited=0"),
         "{line}"
     );
     assert!(line.contains("batch_size=8.0"), "{line}");

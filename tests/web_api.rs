@@ -11,7 +11,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{Stub, gz_bytes, resp, seed_rows};
-use filmfest::cache::CacheMode;
+
 use filmfest::config::Config;
 use filmfest::state::{CrawlConfig, Daemon, Mode};
 use filmfest::store::Store;
@@ -43,8 +43,7 @@ async fn make_app(dir: &Path, seed_base: String) -> AppState {
         retries: 1,
         progress_interval: Duration::ZERO,
         crawl_limit: None,
-        cache_mode: CacheMode::Off,
-        cache_url: "redis://127.0.0.1:6379/0".into(),
+        cache_url: None,
     };
     let daemon = Daemon::new(Arc::new(store), seed_base, tmdb, crawl);
     AppState::new(daemon, filmfest::log::init(), Arc::new(cfg))

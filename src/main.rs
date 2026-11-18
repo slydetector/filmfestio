@@ -70,7 +70,6 @@ async fn main() {
         retries: cfg.tmdb_retries,
         progress_interval: Duration::from_secs(cfg.tmdb_progress_interval_secs),
         crawl_limit: cfg.tmdb_crawl_limit,
-        cache_mode: cfg.tmdb_cache_mode,
         cache_url: cfg.tmdb_cache_url.clone(),
     };
     let daemon = state::Daemon::new(

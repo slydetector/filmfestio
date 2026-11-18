@@ -1,10 +1,12 @@
-//! TMDB response cache (I7): a persistent, O(1) store of raw TMDB movie-detail
+//! TMDB response cache: a persistent, O(1) store of raw TMDB movie-detail
 //! responses, so a fully-warm corpus re-crawls with zero API calls at local
 //! speed. The backend is abstract (`MovieCache`); the production backend is
 //! Valkey (`valkey.rs`). The `CachingSource` decorator sits in front of the
-//! live client: a **hit** re-parses the stored body (no API call, no pacing);
-//! a **miss in `auto`** fetches + stores; a **miss in `only`** is a `NotCached`
-//! skip (offline).
+//! live client and has two policies: **`readwrite`** (a hit re-parses the
+//! stored body — no API call, no pacing; a miss fetches + stores) and
+//! **`refresh`** (always fetch — a cached hit would be stale — overwrite on
+//! 200, `DEL` on 404). "Off" is not a mode: it is `cache: None`, in which case
+//! both policies degenerate to plain API calls.
 //!
 //! "Rate-limit the origin, not the cache": the live `TmdbClient` owns the rate
 //! limiter and paces only real API calls, so a cache hit never touches it.
@@ -19,48 +21,39 @@ use crate::tmdb::{self, MoviePayload, TmdbClient, TmdbError, TmdbSource};
 
 pub mod valkey;
 
-/// How a crawl uses the response cache.
+/// How a run uses the response cache.
 ///
-/// | Mode | Hit | Miss | Writes cache? | Pacing |
-/// |------|-----|------|---------------|--------|
-/// | `off` | — | TMDB (full lifecycle) | no | every fetch paced |
-/// | `readwrite` | serve from cache | TMDB + store (writethrough) | **yes** | hits free, misses paced |
-/// | `readonly` | serve from cache | TMDB (full lifecycle) | **no** | hits free, misses paced |
-/// | `airgapped` | serve from cache | `NotCached` skip, no API | no | hits free, no API to pace |
+/// | Mode | Read | Write | Pacing |
+/// |------|------|-------|--------|
+/// | `readwrite` | serve from cache on a hit | TMDB on a miss + store (write-through) | hits free, misses paced |
+/// | `refresh` | **no read** — always TMDB | overwrite on 200, `DEL` on 404 | every fetch paced |
 ///
-/// `off` ignores the cache entirely. `readwrite` is the normal/warm mode.
-/// `readonly` reads the cache but never mutates it (a miss falls through to the
-/// API). `airgapped` is fully offline — a miss is a `NotCached` skip, no API.
-/// The two read-only modes differ only on the miss: `readonly` goes to the
-/// network, `airgapped` does not.
+/// `readwrite` is the **crawl** policy (serve-from-cache to save API calls).
+/// `refresh` is the **CDC** policy: the id *changed*, so a cached hit would be
+/// stale — always fetch, overwrite the entry on 200, and `DEL` it on 404
+/// (self-heal a removed movie). "Off" is not a mode: it is `cache: None`, in
+/// which case both policies are plain API calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CacheMode {
     #[default]
-    Off,
     ReadWrite,
-    ReadOnly,
-    Airgapped,
+    Refresh,
 }
 
 impl CacheMode {
-    /// Parse an env/action value: `off` | `readwrite` | `readonly` |
-    /// `airgapped` (case-insensitive).
+    /// Parse a value: `readwrite` | `refresh` (case-insensitive).
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "off" => Some(Self::Off),
             "readwrite" => Some(Self::ReadWrite),
-            "readonly" => Some(Self::ReadOnly),
-            "airgapped" => Some(Self::Airgapped),
+            "refresh" => Some(Self::Refresh),
             _ => None,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Off => "off",
             Self::ReadWrite => "readwrite",
-            Self::ReadOnly => "readonly",
-            Self::Airgapped => "airgapped",
+            Self::Refresh => "refresh",
         }
     }
 }
@@ -74,6 +67,8 @@ pub trait MovieCache: Send + Sync {
     async fn get(&self, id: i64) -> Result<Option<Vec<u8>>, CacheError>;
     /// Store the raw (uncompressed) body for `id`.
     async fn put(&self, id: i64, body: &str) -> Result<(), CacheError>;
+    /// Remove the entry for `id`. A delete of an absent key is a no-op.
+    async fn delete(&self, id: i64) -> Result<(), CacheError>;
 }
 
 /// Failure talking to the cache backend.
@@ -117,10 +112,8 @@ impl CacheStats {
     }
 }
 
-/// The caching decorator. `mode` selects off/auto/only; `cache` is `None` in
-/// `off` mode. A hit re-parses the stored body (no API, no pacing); a miss in
-/// `auto` fetches via `inner` (paced) and stores; a miss in `only` is
-/// `NotCached`.
+/// The caching decorator. `mode` selects `readwrite`/`refresh`; `cache` is
+/// `None` when the cache is off (both policies then make plain API calls).
 pub struct CachingSource<C: MovieCache> {
     inner: Arc<TmdbClient>,
     cache: Option<Arc<C>>,
@@ -148,10 +141,6 @@ impl<C: MovieCache> CachingSource<C> {
 impl<C: MovieCache + Send + Sync + 'static> TmdbSource for CachingSource<C> {
     async fn movie(&self, id: i64) -> Result<MoviePayload, TmdbError> {
         match self.mode {
-            CacheMode::Off => {
-                self.stats.miss(); // no cache → every fetch is an origin call
-                self.inner.movie(id).await
-            }
             CacheMode::ReadWrite => {
                 // Best-effort read: on a backend error, fall through to the API.
                 if let Some(cache) = &self.cache
@@ -167,47 +156,32 @@ impl<C: MovieCache + Send + Sync + 'static> TmdbSource for CachingSource<C> {
                 }
                 tmdb::parse_movie(&body)
             }
-            CacheMode::ReadOnly => {
-                // Serve a hit; a miss falls through to the API but is NOT stored.
-                if let Some(cache) = &self.cache
-                    && let Ok(Some(compressed)) = cache.get(id).await
-                {
-                    self.stats.hit();
-                    return decompress_body(&compressed);
-                }
+            CacheMode::Refresh => {
+                // Bypass the read: the id changed, so a cached hit would be
+                // stale — always fetch (paced).
                 self.stats.miss();
-                let body = self.inner.movie_body(id).await?; // paced; NotFound propagates
-                tmdb::parse_movie(&body)
-            }
-            CacheMode::Airgapped => {
-                let cache = self
-                    .cache
-                    .as_ref()
-                    .expect("airgapped mode requires a cache");
-                match cache
-                    .get(id)
-                    .await
-                    .map_err(|e| TmdbError::Cache(e.to_string()))?
-                {
-                    Some(compressed) => {
-                        self.stats.hit();
-                        decompress_body(&compressed)
+                let body = match self.inner.movie_body(id).await {
+                    Ok(b) => b,
+                    // 404: the movie is gone → drop the stale entry (self-heal),
+                    // then propagate so the pool deletes the DB row.
+                    Err(TmdbError::NotFound { .. }) => {
+                        if let Some(cache) = &self.cache {
+                            let _ = cache.delete(id).await;
+                        }
+                        return Err(TmdbError::NotFound { id });
                     }
-                    None => {
-                        self.stats.miss();
-                        Err(TmdbError::NotCached { id })
-                    }
+                    Err(e) => return Err(e),
+                };
+                if let Some(cache) = &self.cache {
+                    let _ = cache.put(id, &body).await; // best-effort overwrite
                 }
+                tmdb::parse_movie(&body)
             }
         }
     }
 
     async fn validate_key(&self) -> Result<(), TmdbError> {
-        match self.mode {
-            // Offline — there is no API to validate against; assume valid.
-            CacheMode::Airgapped => Ok(()),
-            _ => self.inner.validate_key().await,
-        }
+        self.inner.validate_key().await
     }
 }
 
@@ -241,11 +215,13 @@ mod tests {
     #[test]
     fn cache_mode_parse() {
         assert_eq!(CacheMode::parse("readwrite"), Some(CacheMode::ReadWrite));
-        assert_eq!(CacheMode::parse("readonly"), Some(CacheMode::ReadOnly));
-        assert_eq!(CacheMode::parse("AIRGAPPED"), Some(CacheMode::Airgapped));
-        assert_eq!(CacheMode::parse("off"), Some(CacheMode::Off));
+        assert_eq!(CacheMode::parse("refresh"), Some(CacheMode::Refresh));
+        assert_eq!(CacheMode::parse("READWRITE"), Some(CacheMode::ReadWrite));
+        assert_eq!(CacheMode::parse("off"), None);
+        assert_eq!(CacheMode::parse("readonly"), None);
+        assert_eq!(CacheMode::parse("airgapped"), None);
         assert_eq!(CacheMode::parse("nope"), None);
-        assert_eq!(CacheMode::default(), CacheMode::Off);
+        assert_eq!(CacheMode::default(), CacheMode::ReadWrite);
     }
 
     #[test]

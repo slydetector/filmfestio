@@ -77,6 +77,13 @@ pub enum WriteJob {
         payload: Box<MoviePayload>,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    /// Delete one movie by id (a 404 in CDC): `DELETE FROM tmdb_movies WHERE
+    /// id=?` (cascades to `tmdb_releases`). Replies the rows deleted (0 when
+    /// absent — idempotent).
+    DeleteMovie {
+        id: i64,
+        reply: oneshot::Sender<Result<u64, String>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -226,6 +233,9 @@ async fn handle_job(
         }
         WriteJob::SetMode { at, reply, .. } => {
             let _ = reply.send(set_mode(pool, &at).await);
+        }
+        WriteJob::DeleteMovie { id, reply } => {
+            let _ = reply.send(delete_movie(pool, id).await);
         }
         // Upserts are batched in the writer loop (`spawn`), never routed here.
         WriteJob::UpsertMovie { .. } => unreachable!("upserts are batched in spawn"),
@@ -394,6 +404,18 @@ async fn set_mode(pool: &SqlitePool, at: &str) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Delete one movie by id (a 404 in CDC). `tmdb_releases.movie_id … ON DELETE
+/// CASCADE` removes its release rows. Returns the rows deleted (0 when the id
+/// is absent — idempotent).
+async fn delete_movie(pool: &SqlitePool, id: i64) -> Result<u64, String> {
+    let res = sqlx::query("DELETE FROM tmdb_movies WHERE id = ?1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(res.rows_affected())
 }
 
 /// One movie, one committed transaction. Upsert the `tmdb_movies` row

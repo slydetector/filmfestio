@@ -61,10 +61,9 @@ pub struct CrawlConfig {
     pub progress_interval: Duration,
     /// Dev/testing cap on items per run (per-run `limit` takes precedence).
     pub crawl_limit: Option<u64>,
-    /// Default response-cache mode (per-run `cache` override takes precedence).
-    pub cache_mode: CacheMode,
-    /// Valkey URL for the response cache (used by auto/only).
-    pub cache_url: String,
+    /// Valkey URL for the response cache. **Presence** turns the cache on
+    /// (`readwrite` for the crawl, `refresh` for CDC); `None` = off.
+    pub cache_url: Option<String>,
 }
 
 /// The single source for a completed crawl's run row, logs, and API response.
@@ -165,16 +164,11 @@ impl Daemon {
     /// Launch a crawl as a tracked background task. The handle is stored in
     /// `crawl_task` so shutdown can cancel + join it before closing the store.
     /// `label` names the completion log. Fire-and-forget.
-    pub fn spawn_crawl(
-        self: Arc<Self>,
-        limit: Option<u64>,
-        cache: Option<CacheMode>,
-        label: &'static str,
-    ) {
+    pub fn spawn_crawl(self: Arc<Self>, limit: Option<u64>, label: &'static str) {
         let label = label.to_string();
         let daemon = self.clone();
         let child = tokio::spawn(async move {
-            let res = daemon.run_crawl(limit, cache).await;
+            let res = daemon.run_crawl(limit).await;
             match &res {
                 Ok(r) => tracing::info!(
                     ids = r.ids,
@@ -263,26 +257,21 @@ impl Daemon {
     /// rollups. The caller must have called `begin_crawl` first; this returns
     /// the daemon to `Steady` on every path. `limit` (per-run) takes
     /// precedence over the config `crawl_limit`.
-    pub async fn run_crawl(
-        &self,
-        limit: Option<u64>,
-        cache: Option<CacheMode>,
-    ) -> Result<CrawlReport, CrawlRunError> {
+    pub async fn run_crawl(&self, limit: Option<u64>) -> Result<CrawlReport, CrawlRunError> {
         let started = Timestamp::now();
         let effective_limit = limit.or(self.crawl.crawl_limit);
-        let effective_cache = cache.unwrap_or(self.crawl.cache_mode);
 
         // Shared per-window cache hit/miss tally — the ticker reports the hit-rate.
         let cache_stats = Arc::new(CacheStats::new());
-        // Build the fetch source (live client, or a caching decorator). In
-        // `only` mode there is no API, so `validate_key` is a no-op.
+        // Build the fetch source. The crawl always uses `readwrite`; the cache
+        // is attached only when a URL is configured.
         let source = match self
-            .build_source(effective_cache, cache_stats.clone())
+            .build_source(CacheMode::ReadWrite, cache_stats.clone())
             .await
         {
             Ok(s) => s,
             Err(e) => {
-                self.finish_failed(started, self.crawl.cache_mode).await;
+                self.finish_failed(started).await;
                 return Err(e);
             }
         };
@@ -290,7 +279,7 @@ impl Daemon {
         // (1) Fail fast on a bad key — no crawl without a valid key. A failed
         // key still records a run row (status 'failed').
         if let Err(e) = source.validate_key().await {
-            self.finish_failed(started, effective_cache).await;
+            self.finish_failed(started).await;
             return Err(CrawlRunError::Key(e.to_string()));
         }
 
@@ -302,7 +291,7 @@ impl Daemon {
         let plan = match planner::plan(&self.store.pool(), opts).await {
             Ok(p) => p,
             Err(e) => {
-                self.finish_failed(started, effective_cache).await;
+                self.finish_failed(started).await;
                 return Err(CrawlRunError::Plan(e.to_string()));
             }
         };
@@ -323,6 +312,7 @@ impl Daemon {
                 workers: self.crawl.workers,
                 retries: self.crawl.retries,
                 backoff_base: Duration::from_secs(1),
+                delete_on_404: false, // the crawl: a 404 writes nothing
             },
             &self.cancel,
         )
@@ -349,7 +339,7 @@ impl Daemon {
             not_found = progress.not_found(),
             failed = progress.failed(),
             rate_limited = progress.rate_limited(),
-            cache = effective_cache.as_str(),
+            cache_on = self.crawl.cache_url.is_some(),
             duration = crate::util::humanize_secs(report.duration_ms as f64 / 1000.0),
             "crawl complete"
         );
@@ -357,35 +347,36 @@ impl Daemon {
 
         // (5) Record the run (always) and the rollups (only on success).
         let failed = run_err.is_err();
-        self.record_crawl(started, &report, failed, effective_cache)
-            .await;
+        self.record_crawl(started, &report, failed).await;
         self.end_crawl().await;
 
         run_err.map(|()| report)
     }
 
-    /// Build the fetch source for a run: the live client in `off` mode, or a
-    /// `CachingSource` in front of it (auto/only). In `auto`/`only` the cache
-    /// must be reachable (bounded `ValkeyCache::connect`).
+    /// Build the fetch source for a run: a `CachingSource` in the given mode
+    /// (crawl `readwrite`, CDC `refresh`). The cache is attached only when a
+    /// URL is configured (`self.crawl.cache_url`); otherwise both modes make
+    /// plain API calls. When attached, the cache must be reachable (bounded
+    /// `ValkeyCache::connect`).
     async fn build_source(
         &self,
         mode: CacheMode,
         stats: Arc<CacheStats>,
     ) -> Result<CachingSource<ValkeyCache>, CrawlRunError> {
-        let cache: Option<Arc<ValkeyCache>> = match mode {
-            CacheMode::Off => None,
-            _ => Some(Arc::new(
-                ValkeyCache::connect(&self.crawl.cache_url)
+        let cache: Option<Arc<ValkeyCache>> = match &self.crawl.cache_url {
+            Some(url) => Some(Arc::new(
+                ValkeyCache::connect(url)
                     .await
                     .map_err(|e| CrawlRunError::Cache(e.to_string()))?,
             )),
+            None => None,
         };
         Ok(CachingSource::new(self.tmdb.clone(), cache, mode).with_stats(stats))
     }
 
     /// Record a zeroed, failed run row and return to Steady (early-failure
     /// paths: bad key, plan error).
-    async fn finish_failed(&self, started: Timestamp, cache: CacheMode) {
+    async fn finish_failed(&self, started: Timestamp) {
         let report = CrawlReport {
             ids: 0,
             upserts: 0,
@@ -394,26 +385,20 @@ impl Daemon {
             duration_ms: (Timestamp::now() - started).as_millis() as i64,
             aborted: false,
         };
-        self.record_crawl(started, &report, true, cache).await;
+        self.record_crawl(started, &report, true).await;
         self.end_crawl().await;
     }
 
     /// Record a `tmdb_runs` row (always) and, on success, refresh the
     /// `app_state` rollups (`crawl_started_at`, `crawl_finished_at`,
     /// `movies_ok`). A failed run leaves the rollups at their last good values.
-    async fn record_crawl(
-        &self,
-        started: Timestamp,
-        report: &CrawlReport,
-        failed: bool,
-        cache: CacheMode,
-    ) {
+    async fn record_crawl(&self, started: Timestamp, report: &CrawlReport, failed: bool) {
         let status = if failed { "failed" } else { "ok" };
         let detail = serde_json::json!({
             "status": status,
             "rate": self.crawl.rps,
             "workers": self.crawl.workers,
-            "cache": cache.as_str(),
+            "cache_on": self.crawl.cache_url.is_some(),
             "aborted": report.aborted,
         })
         .to_string();
@@ -585,7 +570,7 @@ impl Daemon {
         if movies == 0 {
             tracing::info!("corpus empty — auto-crawl starting");
             if self.begin_crawl().await.is_ok() {
-                self.spawn_crawl(None, None, "auto-crawl");
+                self.spawn_crawl(None, "auto-crawl");
             }
         } else {
             tracing::info!(movies, "corpus present — no auto-crawl");
