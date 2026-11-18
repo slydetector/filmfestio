@@ -348,6 +348,76 @@ async fn start_crawl_records_run_row_and_rollups() {
     assert!(fin.is_some(), "rollup crawl_finished_at set");
 }
 
+/// A completed crawl bootstraps the CDC cursor (`cdc_processed_through` →
+/// yesterday) when unset, and never rewinds it on a re-crawl (a CDC run may have
+/// advanced it past yesterday).
+#[tokio::test]
+async fn start_crawl_bootstraps_cdc_cursor_without_rewind() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::spawn().await;
+    stub.set("/configuration?api_key=k", vec![resp(200, b"{}")])
+        .await;
+    // Two 200s so both the first crawl and the re-crawl fetch the movie.
+    stub.set(
+        &crawl_path(CRAWL_MOVIE_ID),
+        vec![
+            resp(200, CRAWL_FIXTURE.as_bytes()),
+            resp(200, CRAWL_FIXTURE.as_bytes()),
+        ],
+    )
+    .await;
+    let app = make_app(dir.path(), format!("http://{}", stub.addr)).await;
+    let pool = app.daemon.store().pool();
+    let now = jiff::Timestamp::now()
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .date();
+
+    // First crawl (fresh db, cursor NULL) → bootstraps the cursor to yesterday.
+    seed_rows(app.daemon.store(), d(2026, 11, 15), &[CRAWL_MOVIE_ID]).await;
+    assert_eq!(
+        post(&app, "/api/actions/start-crawl", "{}").await.0,
+        StatusCode::ACCEPTED
+    );
+    wait_crawl_run(&app).await;
+
+    let yesterday = (now - jiff::Span::new().days(1)).to_string();
+    let cur: Option<String> =
+        sqlx::query_scalar("SELECT cdc_processed_through FROM app_state WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        cur.as_deref(),
+        Some(yesterday.as_str()),
+        "first crawl bootstraps the CDC cursor to yesterday"
+    );
+
+    // Simulate CDC having advanced the cursor past yesterday; a re-crawl must not rewind it.
+    let advanced = (now + jiff::Span::new().days(5)).to_string();
+    sqlx::query("UPDATE app_state SET cdc_processed_through = ?1 WHERE id = 1")
+        .bind(&advanced)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        post(&app, "/api/actions/start-crawl", "{}").await.0,
+        StatusCode::ACCEPTED
+    );
+    wait_crawl_run(&app).await;
+
+    let cur2: Option<String> =
+        sqlx::query_scalar("SELECT cdc_processed_through FROM app_state WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        cur2.as_deref(),
+        Some(advanced.as_str()),
+        "a re-crawl does not rewind an advanced cursor"
+    );
+}
+
 /// A per-run `limit` caps the number of items planned/fetched.
 #[tokio::test]
 async fn start_crawl_respects_limit() {

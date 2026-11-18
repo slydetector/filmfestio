@@ -542,6 +542,7 @@ mod tests {
         s.writer_tx()
             .send(WriteJob::UpsertMovie {
                 payload: Box::new(payload),
+                updated_by: "crawl",
                 reply: tx,
             })
             .await
@@ -717,7 +718,10 @@ mod tests {
         // Success: both movies commit, both replies Ok.
         let (t1, r1) = tokio::sync::oneshot::channel();
         let (t2, r2) = tokio::sync::oneshot::channel();
-        let ok_batch = vec![(movie_payload(101, "A"), t1), (movie_payload(102, "B"), t2)];
+        let ok_batch = vec![
+            (movie_payload(101, "A"), "crawl", t1),
+            (movie_payload(102, "B"), "crawl", t2),
+        ];
         assert!(upsert_movies(&s.pool(), ok_batch).await.is_ok());
         assert!(r1.await.unwrap().is_ok());
         assert!(r2.await.unwrap().is_ok());
@@ -735,7 +739,7 @@ mod tests {
             note: "".into(),
         };
         bad.releases = vec![dup.clone(), dup];
-        let bad_batch = vec![(movie_payload(103, "C"), t3), (bad, t4)];
+        let bad_batch = vec![(movie_payload(103, "C"), "crawl", t3), (bad, "crawl", t4)];
         assert!(upsert_movies(&s.pool(), bad_batch).await.is_err());
         assert!(r3.await.unwrap().is_err());
         assert!(r4.await.unwrap().is_err());

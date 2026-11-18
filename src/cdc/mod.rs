@@ -44,6 +44,31 @@ pub struct EnumResult {
     pub window_end_utc: String,
 }
 
+/// The single source for a completed CDC run's run row, logs, and API response
+/// (mirrors `CrawlReport`).
+#[derive(Debug, Clone)]
+pub struct CdcReport {
+    /// First complete UTC day in the window.
+    pub window_start_utc: String,
+    /// Last complete UTC day in the window (the new cursor on success).
+    pub window_end_utc: String,
+    /// Total list-endpoint pages fetched across all days.
+    pub pages: u32,
+    /// `ids.len()` — the enumerated change count.
+    pub ids: i64,
+    /// 200 re-fetches upserted (`updated_by='cdc'`).
+    pub upserts: i64,
+    /// 404s that deleted a row.
+    pub deletions: i64,
+    /// Sample of deleted ids (≤ 100) for the `deleted_ids` column.
+    pub deleted_sample: Vec<i64>,
+    pub not_found: i64,
+    pub failures: i64,
+    pub duration_ms: i64,
+    /// `true` when the run aborted (bad key / run error) before completion.
+    pub aborted: bool,
+}
+
 /// Enumerator options.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EnumOpts {

@@ -8,6 +8,7 @@
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use jiff::Span;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
@@ -17,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cache::valkey::ValkeyCache;
 use crate::cache::{CacheMode, CacheStats, CachingSource};
+use crate::cdc;
 use crate::crawl::pool::CrawlProgress;
 use crate::crawl::{planner, pool};
 use crate::seed;
@@ -87,6 +89,22 @@ pub enum CrawlRunError {
     #[error("cache unavailable: {0}")]
     Cache(String),
     #[error("crawl run failed: {0}")]
+    Run(String),
+}
+
+/// Failure of a full CDC run.
+#[derive(Debug, thiserror::Error)]
+pub enum CdcRunError {
+    /// No processed-through cursor set (run a crawl first).
+    #[error("no processed-through cursor — run a crawl before cdc")]
+    NoCursor,
+    #[error("TMDB key validation failed: {0}")]
+    Key(String),
+    #[error("enumeration failed: {0}")]
+    Enum(String),
+    #[error("cache unavailable: {0}")]
+    Cache(String),
+    #[error("cdc run failed: {0}")]
     Run(String),
 }
 
@@ -300,7 +318,7 @@ impl Daemon {
         *self.current_progress.write().unwrap() = Some(progress.clone());
 
         // Log ticker (time-based, `progress_interval`; off when zero).
-        let ticker = self.spawn_ticker(progress.clone(), cache_stats.clone());
+        let ticker = self.spawn_ticker(progress.clone(), cache_stats.clone(), "crawl");
 
         // (4) Run the pool over the id list.
         let res = pool::run(
@@ -313,6 +331,7 @@ impl Daemon {
                 retries: self.crawl.retries,
                 backoff_base: Duration::from_secs(1),
                 delete_on_404: false, // the crawl: a 404 writes nothing
+                updated_by: "crawl",
             },
             &self.cancel,
         )
@@ -351,6 +370,203 @@ impl Daemon {
         self.end_crawl().await;
 
         run_err.map(|()| report)
+    }
+
+    /// Run a CDC pass: enumerate the window, re-fetch every id through a
+    /// `Refresh` source (200 → upsert `'cdc'`, 404 → delete), then — only on a
+    /// non-aborted run — atomically advance the cursor + record the run. `limit`
+    /// caps the enumerated ids (trial runs). The caller manages the mode
+    /// (I4: `begin_cdc`/`end_cdc`); this is the pipeline itself.
+    pub async fn run_cdc(&self, limit: Option<u64>) -> Result<cdc::CdcReport, CdcRunError> {
+        let started = Timestamp::now();
+        let cache_stats = Arc::new(CacheStats::new());
+
+        // (1) Read the cursor; `NULL` means "no bootstrap/crawl yet".
+        let cdc_processed_through = match cdc::read_processed_through(&self.store.pool()).await {
+            Ok(c) => c,
+            Err(cdc::EnumError::NoCursor) => return Err(CdcRunError::NoCursor),
+            Err(e) => return Err(CdcRunError::Run(e.to_string())),
+        };
+
+        // (2) Build the `Refresh` source (the CDC mode is fixed; a `readwrite`
+        // hit-serve would be stale). A cache-connect failure fails the run.
+        let source = match self
+            .build_source(CacheMode::Refresh, cache_stats.clone())
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                self.finish_cdc_failed(started).await;
+                return Err(CdcRunError::Cache(e.to_string()));
+            }
+        };
+
+        // (3) Fail fast on a bad key.
+        if let Err(e) = source.validate_key().await {
+            self.finish_cdc_failed(started).await;
+            return Err(CdcRunError::Key(e.to_string()));
+        }
+
+        // (4) Enumerate `(cursor, yesterday_utc]` (complete UTC days only).
+        let today = Timestamp::now().to_zoned_datetime(TimeZone::UTC).date();
+        let end_day_utc = (today - Span::new().days(1)).to_string();
+        let opts = match limit {
+            Some(n) => cdc::EnumOpts::new().with_limit(n as usize),
+            None => cdc::EnumOpts::new(),
+        };
+        let enum_res =
+            match cdc::enumerate(&self.tmdb, &cdc_processed_through, &end_day_utc, opts).await {
+                Ok(r) => r,
+                Err(e) => {
+                    self.finish_cdc_failed(started).await;
+                    return Err(CdcRunError::Enum(e.to_string()));
+                }
+            };
+
+        let progress = Arc::new(CrawlProgress::new(enum_res.total as u64));
+        *self.current_progress.write().unwrap() = Some(progress.clone());
+        let ticker = self.spawn_ticker(progress.clone(), cache_stats.clone(), "cdc");
+
+        // (5) Re-fetch every id: 200 → upsert ('cdc'), 404 → delete.
+        let res = pool::run(
+            enum_res.ids,
+            &source,
+            &self.store.writer_tx(),
+            &progress,
+            &pool::PoolConfig {
+                workers: self.crawl.workers,
+                retries: self.crawl.retries,
+                backoff_base: Duration::from_secs(1),
+                delete_on_404: true,
+                updated_by: "cdc",
+            },
+            &self.cancel,
+        )
+        .await;
+
+        let aborted = res.is_err() || self.cancel.is_cancelled();
+        let report = cdc::CdcReport {
+            window_start_utc: enum_res.window_start_utc,
+            window_end_utc: enum_res.window_end_utc,
+            pages: enum_res.pages,
+            ids: enum_res.total as i64,
+            upserts: progress.ok() as i64,
+            deletions: progress.deletions() as i64,
+            deleted_sample: progress.deleted_sample(),
+            not_found: progress.not_found() as i64,
+            failures: progress.failed() as i64,
+            duration_ms: (Timestamp::now() - started).as_millis() as i64,
+            aborted,
+        };
+        let run_err = res.map_err(CdcRunError::Run);
+
+        tracing::info!(
+            done = progress.done(),
+            total = progress.total(),
+            upserts = progress.ok(),
+            deletions = progress.deletions(),
+            failed = progress.failed(),
+            window = format!("({}/{})", report.window_start_utc, report.window_end_utc),
+            duration = crate::util::humanize_secs(report.duration_ms as f64 / 1000.0),
+            "cdc complete"
+        );
+        ticker.abort();
+
+        // (6) Record the run (always) + advance the cursor (only on success).
+        self.record_cdc(started, &report, run_err.is_err()).await;
+        *self.current_progress.write().unwrap() = None;
+
+        run_err.map(|()| report)
+    }
+
+    /// Record a `tmdb_runs` row (always) and — on a non-aborted run — advance
+    /// the cursor (`cdc_processed_through`) + the `app_state.cdc_*` rollups in
+    /// ONE transaction. An aborted run records `status='failed'` and leaves the
+    /// cursor (the next run re-does the window — idempotent upserts + deletes).
+    async fn record_cdc(&self, started: Timestamp, report: &cdc::CdcReport, failed: bool) {
+        let status = if failed { "failed" } else { "ok" };
+        let detail = serde_json::json!({
+            "status": status,
+            "window_start": report.window_start_utc,
+            "window_end": report.window_end_utc,
+            "workers": self.crawl.workers,
+            "cache_on": self.crawl.cache_url.is_some(),
+            "aborted": report.aborted,
+        })
+        .to_string();
+        let fin = Timestamp::now();
+        let pool = self.store.pool();
+        let deleted_ids = serde_json::json!(report.deleted_sample).to_string();
+        let started_s = started.to_string();
+        let fin_s = fin.to_string();
+
+        const INSERT: &str = "INSERT INTO tmdb_runs (kind, detail, window_start, window_end, pages, ids, upserts, deletions, deleted_ids, not_found, failures, duration_ms, started_at, finished_at) \
+            VALUES ('cdc', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)";
+        let q = || {
+            sqlx::query(INSERT)
+                .bind(&detail)
+                .bind(&report.window_start_utc)
+                .bind(&report.window_end_utc)
+                .bind(report.pages as i64)
+                .bind(report.ids)
+                .bind(report.upserts)
+                .bind(report.deletions)
+                .bind(&deleted_ids)
+                .bind(report.not_found)
+                .bind(report.failures)
+                .bind(report.duration_ms)
+                .bind(&started_s)
+                .bind(&fin_s)
+        };
+
+        if failed {
+            // Aborted: record the run row only; leave the cursor.
+            if let Err(e) = q().execute(&pool).await {
+                tracing::error!(%e, "failed to record cdc run");
+            }
+            return;
+        }
+
+        // Success: cursor advance + rollups + run row, one commit.
+        let res: Result<(), String> = async {
+            let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+            sqlx::query(
+                "UPDATE app_state SET cdc_processed_through = ?1, cdc_last_run_at = ?2, cdc_last_run_status = ?3, cdc_last_run_ids = ?4, cdc_last_run_deletions = ?5 WHERE id = 1",
+            )
+            .bind(&report.window_end_utc)
+            .bind(&fin_s)
+            .bind(status)
+            .bind(report.ids)
+            .bind(report.deletions)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            q().execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            tx.commit().await.map_err(|e| e.to_string())
+        }
+        .await;
+        if let Err(e) = res {
+            tracing::error!(%e, "failed to advance cdc cursor + record run");
+        }
+    }
+
+    /// Record a zeroed, failed CDC run row (early-failure paths: bad key, cache
+    /// connect, enumeration) and leave the cursor.
+    async fn finish_cdc_failed(&self, started: Timestamp) {
+        let report = cdc::CdcReport {
+            window_start_utc: String::new(),
+            window_end_utc: String::new(),
+            pages: 0,
+            ids: 0,
+            upserts: 0,
+            deletions: 0,
+            deleted_sample: Vec::new(),
+            not_found: 0,
+            failures: 0,
+            duration_ms: (Timestamp::now() - started).as_millis() as i64,
+            aborted: true,
+        };
+        self.record_cdc(started, &report, true).await;
     }
 
     /// Build the fetch source for a run: a `CachingSource` in the given mode
@@ -424,12 +640,19 @@ impl Daemon {
             tracing::error!(%e, "failed to record crawl run");
         }
         if !failed {
+            // Bootstrap the CDC cursor: a completed crawl is a full snapshot as
+            // of now, so CDC takes over from the last complete UTC day (yesterday).
+            // `COALESCE` keeps it unset-only — a re-crawl never rewinds a cursor
+            // that a CDC run has already advanced.
+            let today = Timestamp::now().to_zoned_datetime(TimeZone::UTC).date();
+            let yesterday_utc = (today - Span::new().days(1)).to_string();
             match sqlx::query(
-                "UPDATE app_state SET crawl_started_at = ?1, crawl_finished_at = ?2, movies_ok = ?3 WHERE id = 1",
+                "UPDATE app_state SET crawl_started_at = ?1, crawl_finished_at = ?2, movies_ok = ?3, cdc_processed_through = COALESCE(cdc_processed_through, ?4) WHERE id = 1",
             )
             .bind(started.to_string())
             .bind(fin.to_string())
             .bind(movie_count)
+            .bind(&yesterday_utc)
             .execute(&self.store.pool())
             .await
             {
@@ -445,6 +668,7 @@ impl Daemon {
         &self,
         progress: Arc<CrawlProgress>,
         cache_stats: Arc<CacheStats>,
+        label: &'static str,
     ) -> tokio::task::JoinHandle<()> {
         let interval = self.crawl.progress_interval;
         let progress2 = progress.clone();
@@ -480,7 +704,7 @@ impl Daemon {
                 let cache_hit = cache_stats.take_hit_rate();
                 tracing::info!(
                     "{}",
-                    pool::progress_line(&progress2, rate, avg_batch, cache_hit)
+                    pool::progress_line(&progress2, rate, avg_batch, cache_hit, label)
                 );
             }
         })

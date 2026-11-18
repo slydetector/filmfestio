@@ -29,6 +29,8 @@ pub struct PoolConfig {
     /// CDC: a 404 deletes the movie row (a deletion), not a `not_found`. The
     /// crawl leaves it `false` (a 404 writes nothing).
     pub delete_on_404: bool,
+    /// Stamped on upserted rows: `"crawl"` or `"cdc"`.
+    pub updated_by: &'static str,
 }
 
 impl PoolConfig {
@@ -39,6 +41,7 @@ impl PoolConfig {
             retries: 5,
             backoff_base: Duration::from_secs(1),
             delete_on_404: false,
+            updated_by: "crawl",
         }
     }
 }
@@ -61,6 +64,8 @@ pub struct CrawlProgress {
     failed: AtomicU64,
     /// 429 rate-limit responses observed (retried); does not bump `done`.
     rate_limited: AtomicU64,
+    /// Sample of deleted ids (a 404 in CDC), capped at 100 — feeds the run row.
+    deleted_ids: Mutex<Vec<i64>>,
     started_millis: AtomicI64,
 }
 
@@ -74,6 +79,7 @@ impl CrawlProgress {
             deletions: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             rate_limited: AtomicU64::new(0),
+            deleted_ids: Mutex::new(Vec::new()),
             started_millis: AtomicI64::new(Timestamp::now().as_millisecond()),
         }
     }
@@ -91,6 +97,17 @@ impl CrawlProgress {
     }
     pub fn deletions(&self) -> u64 {
         self.deletions.load(Ordering::Relaxed)
+    }
+    /// Record a deleted id in the sample (capped at 100 for the run row).
+    pub fn record_deletion(&self, id: i64) {
+        let mut v = self.deleted_ids.lock().unwrap();
+        if v.len() < 100 {
+            v.push(id);
+        }
+    }
+    /// The collected deleted-id sample (≤ 100).
+    pub fn deleted_sample(&self) -> Vec<i64> {
+        self.deleted_ids.lock().unwrap().clone()
     }
     pub fn failed(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
@@ -181,6 +198,7 @@ pub fn progress_line(
     rate: f64,
     avg_batch: Option<f64>,
     cache_hit: Option<f64>,
+    label: &str,
 ) -> String {
     let done = p.done();
     let total = p.total();
@@ -194,7 +212,7 @@ pub fn progress_line(
     let batch = avg_batch.map_or("0.0".to_string(), |b| format!("{b:.1}"));
     let cache = cache_hit.map_or("0.0".to_string(), |c| format!("{c:.1}"));
     format!(
-        "crawl in progress: {done}/{total} ({pct}%) rate={rate:.1}/s eta={eta_h} ok={} not_found={} deletions={} failed={} rate_limited={} batch_size={batch} cache_hit={cache}%",
+        "{label} in progress: {done}/{total} ({pct}%) rate={rate:.1}/s eta={eta_h} ok={} not_found={} deletions={} failed={} rate_limited={} batch_size={batch} cache_hit={cache}%",
         p.ok(),
         p.not_found(),
         p.deletions(),
@@ -229,7 +247,10 @@ async fn fetch_and_write<S: TmdbSource>(
                     .await
                     .is_ok();
                 match (sent, reply_rx.await) {
-                    (true, Ok(Ok(_rows))) => progress.bump(&progress.deletions),
+                    (true, Ok(Ok(_rows))) => {
+                        progress.record_deletion(id);
+                        progress.bump(&progress.deletions);
+                    }
                     _ => progress.bump(&progress.failed),
                 }
             } else {
@@ -260,6 +281,7 @@ async fn fetch_and_write<S: TmdbSource>(
     writer_tx
         .send(WriteJob::UpsertMovie {
             payload: Box::new(payload),
+            updated_by: cfg.updated_by,
             reply: reply_tx,
         })
         .await

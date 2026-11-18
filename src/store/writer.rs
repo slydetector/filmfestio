@@ -75,6 +75,9 @@ pub enum WriteJob {
         /// Boxed so the enum stays small (this variant's payload is large
         /// relative to the others; it is also sent over a bounded channel).
         payload: Box<MoviePayload>,
+        /// Stamped on the row: `'crawl'` (the crawl) or `'cdc'` (a CDC
+        /// re-fetch).
+        updated_by: &'static str,
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// Delete one movie by id (a 404 in CDC): `DELETE FROM tmdb_movies WHERE
@@ -161,13 +164,19 @@ pub fn spawn(
                 // Deliberate buffer: accumulate up to `write_batch` upserts,
                 // each additional pull bounded by `idle` (so a slow tail / the
                 // end of the crawl flushes a partial batch, not a full one).
-                WriteJob::UpsertMovie { payload, reply } => {
-                    let mut batch = vec![(*payload, reply)];
+                WriteJob::UpsertMovie {
+                    payload,
+                    updated_by,
+                    reply,
+                } => {
+                    let mut batch = vec![(*payload, updated_by, reply)];
                     while batch.len() < write_batch {
                         match tokio::time::timeout(idle, rx.recv()).await {
-                            Ok(Some(WriteJob::UpsertMovie { payload, reply })) => {
-                                batch.push((*payload, reply))
-                            }
+                            Ok(Some(WriteJob::UpsertMovie {
+                                payload,
+                                updated_by,
+                                reply,
+                            })) => batch.push((*payload, updated_by, reply)),
                             Ok(Some(other)) => {
                                 pending = Some(other);
                                 break;
@@ -418,19 +427,16 @@ async fn delete_movie(pool: &SqlitePool, id: i64) -> Result<u64, String> {
     Ok(res.rows_affected())
 }
 
-/// One movie, one committed transaction. Upsert the `tmdb_movies` row
-/// (content + `updated_at = now`, `updated_by = 'crawl'`), then replace its
-/// `tmdb_releases` via delete-then-insert (handles rows added *and* removed
-/// between fetches). Any mid-transaction error rolls back the whole movie,
-/// leaving it exactly as it was.
 /// Apply one movie to an **open** transaction (no begin/commit): upsert the
-/// `tmdb_movies` row, then replace its `tmdb_releases` via delete-then-insert
-/// (handles rows added *and* removed between fetches). The caller owns the
-/// transaction — a batch commits them all at once, a single movie is a batch of
-/// one. Any error here rolls the whole open transaction back.
+/// `tmdb_movies` row (content + `updated_at = now`, `updated_by`), then replace
+/// its `tmdb_releases` via delete-then-insert (handles rows added *and* removed
+/// between fetches). The caller owns the transaction — a batch commits them all
+/// at once, a single movie is a batch of one. Any error here rolls the whole
+/// open transaction back.
 async fn upsert_movie_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     payload: &MoviePayload,
+    updated_by: &str,
 ) -> Result<(), String> {
     let m = &payload.movie;
     let now = now_utc_str();
@@ -444,7 +450,7 @@ async fn upsert_movie_tx(
             updated_at, updated_by
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, 'crawl'
+            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26
          )
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title, original_title = excluded.original_title,
@@ -487,6 +493,7 @@ async fn upsert_movie_tx(
     .bind(&m.backdrop_path)
     .bind(&m.details_json)
     .bind(&now)
+    .bind(updated_by)
     .execute(&mut **tx)
     .await
     .map_err(|e| e.to_string())?;
@@ -518,6 +525,14 @@ async fn upsert_movie_tx(
     Ok(())
 }
 
+/// One item of an upsert batch: the payload, the `updated_by` stamp, and the
+/// reply.
+type UpsertBatchItem = (
+    MoviePayload,
+    &'static str,
+    oneshot::Sender<Result<(), String>>,
+);
+
 /// A batch of movies under ONE transaction + ONE commit. Any apply error (or a
 /// failed commit) rolls the whole batch back, leaving every movie in it exactly
 /// as it was. Each movie's oneshot reply gets `Ok(())` on a successful commit,
@@ -525,12 +540,12 @@ async fn upsert_movie_tx(
 /// batch result for logging.
 pub(crate) async fn upsert_movies(
     pool: &SqlitePool,
-    batch: Vec<(MoviePayload, oneshot::Sender<Result<(), String>>)>,
+    batch: Vec<UpsertBatchItem>,
 ) -> Result<(), String> {
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     let mut apply: Result<(), String> = Ok(());
-    for (payload, _) in batch.iter() {
-        if let Err(e) = upsert_movie_tx(&mut tx, payload).await {
+    for (payload, updated_by, _) in batch.iter() {
+        if let Err(e) = upsert_movie_tx(&mut tx, payload, updated_by).await {
             apply = Err(e);
             break;
         }
@@ -540,7 +555,7 @@ pub(crate) async fn upsert_movies(
     } else {
         apply
     };
-    for (_, reply) in batch {
+    for (_, _, reply) in batch {
         let _ = reply.send(match &result {
             Ok(()) => Ok(()),
             Err(e) => Err(e.clone()),

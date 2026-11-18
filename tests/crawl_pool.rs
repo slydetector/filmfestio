@@ -49,6 +49,7 @@ fn cfg_test() -> PoolConfig {
         retries: 3,
         backoff_base: Duration::from_millis(5),
         delete_on_404: false,
+        updated_by: "crawl",
     }
 }
 
@@ -142,6 +143,7 @@ async fn fetch_404_deletes_row_when_delete_on_404() {
         retries: 3,
         backoff_base: Duration::from_millis(5),
         delete_on_404: true,
+        updated_by: "crawl",
     };
     let (res, _) = run(&s, &stub, vec![MOVIE_ID], &cfg_test()).await; // 200 → upsert
     res.unwrap();
@@ -351,7 +353,7 @@ async fn cancelled_token_skips_all_and_returns_promptly() {
 #[tokio::test]
 async fn progress_line_format() {
     let p = CrawlProgress::new(10);
-    let line = pool::progress_line(&p, 12.0, Some(8.0), Some(85.0));
+    let line = pool::progress_line(&p, 12.0, Some(8.0), Some(85.0), "crawl");
     assert!(line.starts_with("crawl in progress: 0/10 (0%)"), "{line}");
     assert!(line.contains("rate="), "{line}");
     assert!(line.contains("eta="), "{line}");
@@ -366,7 +368,7 @@ async fn progress_line_format() {
 #[tokio::test]
 async fn progress_line_omits_batch_when_none() {
     let p = CrawlProgress::new(10);
-    let line = pool::progress_line(&p, 12.0, None, None);
+    let line = pool::progress_line(&p, 12.0, None, None, "crawl");
     assert!(line.contains("batch_size=0.0"), "{line}");
     assert!(line.contains("cache_hit=0.0%"), "{line}");
 }
