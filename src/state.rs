@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::valkey::ValkeyCache;
-use crate::cache::{CacheMode, CachingSource};
+use crate::cache::{CacheMode, CacheStats, CachingSource};
 use crate::crawl::pool::CrawlProgress;
 use crate::crawl::{planner, pool};
 use crate::seed;
@@ -73,7 +73,6 @@ pub struct CrawlReport {
     pub ids: i64,
     pub upserts: i64,
     pub not_found: i64,
-    pub not_cached: i64,
     pub failures: i64,
     pub duration_ms: i64,
     pub aborted: bool,
@@ -273,9 +272,11 @@ impl Daemon {
         let effective_limit = limit.or(self.crawl.crawl_limit);
         let effective_cache = cache.unwrap_or(self.crawl.cache_mode);
 
+        // Shared per-window cache hit/miss tally — the ticker reports the hit-rate.
+        let cache_stats = Arc::new(CacheStats::new());
         // Build the fetch source (live client, or a caching decorator). In
         // `only` mode there is no API, so `validate_key` is a no-op.
-        let source = match self.build_source(effective_cache).await {
+        let source = match self.build_source(effective_cache, cache_stats.clone()).await {
             Ok(s) => s,
             Err(e) => {
                 self.finish_failed(started, self.crawl.cache_mode).await;
@@ -307,7 +308,7 @@ impl Daemon {
         *self.current_progress.write().unwrap() = Some(progress.clone());
 
         // Log ticker (time-based, `progress_interval`; off when zero).
-        let ticker = self.spawn_ticker(progress.clone());
+        let ticker = self.spawn_ticker(progress.clone(), cache_stats.clone());
 
         // (4) Run the pool over the id list.
         let res = pool::run(
@@ -324,12 +325,13 @@ impl Daemon {
         )
         .await;
 
-        let aborted = res.is_err();
+        // Aborted when the run errored *or* was cancelled mid-run (SIGINT
+        // returns `Ok` from the pool — it's a clean early stop, not a failure).
+        let aborted = res.is_err() || self.cancel.is_cancelled();
         let report = CrawlReport {
             ids: plan.total as i64,
             upserts: progress.ok() as i64,
             not_found: progress.not_found() as i64,
-            not_cached: progress.not_cached() as i64,
             failures: progress.failed() as i64,
             duration_ms: (Timestamp::now() - started).as_millis() as i64,
             aborted,
@@ -342,7 +344,6 @@ impl Daemon {
             total = progress.total(),
             ok = progress.ok(),
             not_found = progress.not_found(),
-            not_cached = progress.not_cached(),
             failed = progress.failed(),
             rate_limited = progress.rate_limited(),
             cache = effective_cache.as_str(),
@@ -366,6 +367,7 @@ impl Daemon {
     async fn build_source(
         &self,
         mode: CacheMode,
+        stats: Arc<CacheStats>,
     ) -> Result<CachingSource<ValkeyCache>, CrawlRunError> {
         let cache: Option<Arc<ValkeyCache>> = match mode {
             CacheMode::Off => None,
@@ -375,7 +377,7 @@ impl Daemon {
                     .map_err(|e| CrawlRunError::Cache(e.to_string()))?,
             )),
         };
-        Ok(CachingSource::new(self.tmdb.clone(), cache, mode))
+        Ok(CachingSource::new(self.tmdb.clone(), cache, mode).with_stats(stats))
     }
 
     /// Record a zeroed, failed run row and return to Steady (early-failure
@@ -385,7 +387,6 @@ impl Daemon {
             ids: 0,
             upserts: 0,
             not_found: 0,
-            not_cached: 0,
             failures: 0,
             duration_ms: (Timestamp::now() - started).as_millis() as i64,
             aborted: false,
@@ -410,7 +411,6 @@ impl Daemon {
             "rate": self.crawl.rps,
             "workers": self.crawl.workers,
             "cache": cache.as_str(),
-            "not_cached": report.not_cached,
             "aborted": report.aborted,
         })
         .to_string();
@@ -453,9 +453,14 @@ impl Daemon {
 
     /// A time-based ticker: sample the progress every `progress_interval` and
     /// log a line; stops when the run is done. `None` when the interval is 0.
-    fn spawn_ticker(&self, progress: Arc<CrawlProgress>) -> tokio::task::JoinHandle<()> {
+    fn spawn_ticker(
+        &self,
+        progress: Arc<CrawlProgress>,
+        cache_stats: Arc<CacheStats>,
+    ) -> tokio::task::JoinHandle<()> {
         let interval = self.crawl.progress_interval;
         let progress2 = progress.clone();
+        let batch_stats = self.store.batch_stats();
         tokio::spawn(async move {
             if interval == Duration::ZERO {
                 return;
@@ -483,7 +488,9 @@ impl Daemon {
                 if done >= progress2.total() {
                     break;
                 }
-                tracing::info!("{}", pool::progress_line(&progress2, rate));
+                let avg_batch = batch_stats.take_avg();
+                let cache_hit = cache_stats.take_hit_rate();
+                tracing::info!("{}", pool::progress_line(&progress2, rate, avg_batch, cache_hit));
             }
         })
     }

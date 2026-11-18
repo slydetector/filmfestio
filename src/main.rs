@@ -59,7 +59,9 @@ async fn main() {
     // first startup (seed_date IS NULL, then empty corpus).
     let limiter = Arc::new(ratelimit::RateLimiter::new(
         cfg.tmdb_rps_limit as u32,
-        cfg.tmdb_workers,
+        // Burst ≈ 1s of the sustained rate — NOT the worker count, so raising
+        // workers for throughput doesn't grow the 429 spike on a cold start.
+        cfg.tmdb_rps_limit as usize,
     ));
     let tmdb = Arc::new(tmdb::TmdbClient::new(&cfg.tmdb_api_key, limiter));
     let crawl = state::CrawlConfig {

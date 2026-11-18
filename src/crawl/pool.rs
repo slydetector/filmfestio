@@ -53,7 +53,6 @@ pub struct CrawlProgress {
     total: AtomicU64,
     ok: AtomicU64,
     not_found: AtomicU64,
-    not_cached: AtomicU64,
     failed: AtomicU64,
     /// 429 rate-limit responses observed (retried); does not bump `done`.
     rate_limited: AtomicU64,
@@ -67,7 +66,6 @@ impl CrawlProgress {
             total: AtomicU64::new(total),
             ok: AtomicU64::new(0),
             not_found: AtomicU64::new(0),
-            not_cached: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             rate_limited: AtomicU64::new(0),
             started_millis: AtomicI64::new(Timestamp::now().as_millisecond()),
@@ -84,9 +82,6 @@ impl CrawlProgress {
     }
     pub fn not_found(&self) -> u64 {
         self.not_found.load(Ordering::Relaxed)
-    }
-    pub fn not_cached(&self) -> u64 {
-        self.not_cached.load(Ordering::Relaxed)
     }
     pub fn failed(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
@@ -143,7 +138,7 @@ pub async fn run<S: TmdbSource>(
                     if abort.flag.load(Ordering::Relaxed) {
                         return Ok(());
                     }
-                    fetch_and_write(id, client, writer_tx, progress, &abort, cfg).await
+                    fetch_and_write(id, client, writer_tx, progress, &abort, cfg, token).await
                 }
             }
         })
@@ -167,8 +162,17 @@ pub async fn run<S: TmdbSource>(
 /// per-second throughput over the *most recent interval* — the caller measures
 /// it (from the previous sample) so the line reflects current speed rather than
 /// a cumulative average, which decays toward the steady rate and misleads
-/// during an initial burst.
-pub fn progress_line(p: &CrawlProgress, rate: f64) -> String {
+/// during an initial burst. `avg_batch` is the writer's average upsert-batch
+/// size over the same interval (`None` when nothing committed) — higher means
+/// more commit amortization. `cache_hit` is the response-cache hit rate over
+/// the same interval, as a percentage (`None` → 0.0; `off` mode is always 0.0
+/// because every fetch hits the origin).
+pub fn progress_line(
+    p: &CrawlProgress,
+    rate: f64,
+    avg_batch: Option<f64>,
+    cache_hit: Option<f64>,
+) -> String {
     let done = p.done();
     let total = p.total();
     let pct = (done * 100).checked_div(total).unwrap_or(100);
@@ -178,11 +182,12 @@ pub fn progress_line(p: &CrawlProgress, rate: f64) -> String {
         0.0
     };
     let eta_h = crate::util::humanize_secs(eta);
+    let batch = avg_batch.map_or("0.0".to_string(), |b| format!("{b:.1}"));
+    let cache = cache_hit.map_or("0.0".to_string(), |c| format!("{c:.1}"));
     format!(
-        "crawl in progress: {done}/{total} ({pct}%) rate={rate:.1}/s eta={eta_h} ok={} not_found={} not_cached={} failed={} rate_limited={}",
+        "crawl in progress: {done}/{total} ({pct}%) rate={rate:.1}/s eta={eta_h} ok={} not_found={} failed={} rate_limited={} batch_size={batch} cache_hit={cache}%",
         p.ok(),
         p.not_found(),
-        p.not_cached(),
         p.failed(),
         p.rate_limited()
     )
@@ -197,17 +202,18 @@ async fn fetch_and_write<S: TmdbSource>(
     progress: &CrawlProgress,
     abort: &Abort,
     cfg: &PoolConfig,
+    token: &CancellationToken,
 ) -> Result<(), TmdbError> {
-    let payload = match fetch_with_retry(id, client, cfg, progress).await {
+    let payload = match fetch_with_retry(id, client, cfg, progress, token).await {
         Ok(p) => p,
         // 404: no write, no retry — the id stays unfetched.
         Err(TmdbError::NotFound { .. }) => {
             progress.bump(&progress.not_found);
             return Ok(());
         }
-        // `only` cache mode: not cached, no fetch — no write, counted not_cached.
+        // `airgapped` mode: not cached, no fetch — no write, counted not_found.
         Err(TmdbError::NotCached { .. }) => {
-            progress.bump(&progress.not_cached);
+            progress.bump(&progress.not_found);
             return Ok(());
         }
         // 401/403: bad key — abort the whole run.
@@ -217,6 +223,8 @@ async fn fetch_and_write<S: TmdbSource>(
             *abort.reason.lock().unwrap() = Some(format!("bad TMDB API key (HTTP {status})"));
             return Err(TmdbError::Auth { status });
         }
+        // Cancelled (SIGINT mid-fetch): skip, no tally — the id stays unfetched.
+        Err(TmdbError::Cancelled) => return Ok(()),
         // Retries exhausted (429/5xx/network/BadBody): no write, keep going.
         Err(e) => {
             progress.bump(&progress.failed);
@@ -251,10 +259,18 @@ async fn fetch_with_retry<S: TmdbSource>(
     client: &S,
     cfg: &PoolConfig,
     progress: &CrawlProgress,
+    token: &CancellationToken,
 ) -> Result<MoviePayload, TmdbError> {
     let mut attempt = 0u32;
     loop {
-        match client.movie(id).await {
+        // Race the fetch against the cancel token so a hung/slow response is
+        // dropped the instant SIGINT lands — cancellation is abortive *within*
+        // an item, not just between them.
+        let result = tokio::select! {
+            r = client.movie(id) => r,
+            _ = token.cancelled() => return Err(TmdbError::Cancelled),
+        };
+        match result {
             Ok(p) => return Ok(p),
             Err(TmdbError::NotFound { .. }) => return Err(TmdbError::NotFound { id }),
             Err(TmdbError::Auth { status }) => return Err(TmdbError::Auth { status }),
@@ -275,7 +291,12 @@ async fn fetch_with_retry<S: TmdbSource>(
                     _ => backoff_delay(cfg.backoff_base, attempt)
                         .mul_f64(1.0 + rand::random::<f64>() * 0.25),
                 };
-                tokio::time::sleep(wait).await;
+                // Race the backoff sleep against the token too (don't sit out a
+                // backoff after a cancel).
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = token.cancelled() => return Err(TmdbError::Cancelled),
+                };
             }
         }
     }

@@ -46,13 +46,17 @@ pub enum TmdbError {
     /// 200, but the body did not parse as a movie object.
     #[error("bad response body: {0}")]
     BadBody(String),
-    /// `only` cache mode: the id is not in the local cache (no API call made).
-    /// Treated like `NotFound`: no write, no retry, counted `not_cached`.
+    /// `airgapped` cache mode: the id is not in the local cache (no API call
+    /// made). Treated like `NotFound`: no write, no retry, counted `not_found`.
     #[error("movie {id} not in cache (offline)")]
     NotCached { id: i64 },
     /// The response cache (Valkey) could not be read/written.
     #[error("cache error: {0}")]
     Cache(String),
+    /// The run was cancelled (SIGINT) mid-fetch. Not a failure — the id stays
+    /// unfetched; the pool drains and the run is recorded as aborted-by-cancel.
+    #[error("crawl cancelled")]
+    Cancelled,
 }
 
 /// The TMDB fetch boundary, abstracted so the crawl pool can run against the

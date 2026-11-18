@@ -92,7 +92,7 @@ async fn crawl_block(s: &AppState) -> Value {
     };
     json!({
         "done": done, "total": total, "rate": rate, "eta": eta,
-        "failures": p.failed(), "not_found": p.not_found(), "not_cached": p.not_cached(), "ok": p.ok(),
+        "failures": p.failed(), "not_found": p.not_found(), "ok": p.ok(),
         "rate_limited": p.rate_limited(),
     })
 }

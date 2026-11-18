@@ -11,6 +11,7 @@
 
 use std::io::{Read, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
@@ -84,6 +85,38 @@ pub enum CacheError {
     Zlib(String),
 }
 
+/// Per-window cache hit/miss tally, shared between the [`CachingSource`] (which
+/// increments on every fetch) and the progress ticker (which reads-and-resets
+/// each interval to report the window hit-rate). Mirrors the writer's
+/// `BatchStats` pattern.
+#[derive(Debug, Default)]
+pub struct CacheStats {
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl CacheStats {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// A fetch served from the cache (no API call).
+    pub fn hit(&self) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+    }
+    /// A fetch that went to the origin (API), i.e. a cache miss / no cache.
+    pub fn miss(&self) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Read-and-reset the window totals → the hit rate as a percentage, or
+    /// `None` when no fetch landed in the window.
+    pub fn take_hit_rate(&self) -> Option<f64> {
+        let hits = self.hits.swap(0, Ordering::Relaxed);
+        let misses = self.misses.swap(0, Ordering::Relaxed);
+        let total = hits + misses;
+        (total > 0).then(|| hits as f64 / total as f64 * 100.0)
+    }
+}
+
 /// The caching decorator. `mode` selects off/auto/only; `cache` is `None` in
 /// `off` mode. A hit re-parses the stored body (no API, no pacing); a miss in
 /// `auto` fetches via `inner` (paced) and stores; a miss in `only` is
@@ -92,25 +125,42 @@ pub struct CachingSource<C: MovieCache> {
     inner: Arc<TmdbClient>,
     cache: Option<Arc<C>>,
     mode: CacheMode,
+    stats: Arc<CacheStats>,
 }
 
 impl<C: MovieCache> CachingSource<C> {
     pub fn new(inner: Arc<TmdbClient>, cache: Option<Arc<C>>, mode: CacheMode) -> Self {
-        Self { inner, cache, mode }
+        Self {
+            inner,
+            cache,
+            mode,
+            stats: Arc::new(CacheStats::new()),
+        }
+    }
+    /// Share a [`CacheStats`] handle so the progress ticker can report the
+    /// window hit-rate (the crawl injects its handle here).
+    pub fn with_stats(mut self, stats: Arc<CacheStats>) -> Self {
+        self.stats = stats;
+        self
     }
 }
 
 impl<C: MovieCache + Send + Sync + 'static> TmdbSource for CachingSource<C> {
     async fn movie(&self, id: i64) -> Result<MoviePayload, TmdbError> {
         match self.mode {
-            CacheMode::Off => self.inner.movie(id).await,
+            CacheMode::Off => {
+                self.stats.miss(); // no cache → every fetch is an origin call
+                self.inner.movie(id).await
+            }
             CacheMode::ReadWrite => {
                 // Best-effort read: on a backend error, fall through to the API.
                 if let Some(cache) = &self.cache
                     && let Ok(Some(compressed)) = cache.get(id).await
                 {
+                    self.stats.hit();
                     return decompress_body(&compressed);
                 }
+                self.stats.miss();
                 let body = self.inner.movie_body(id).await?; // paced; NotFound propagates
                 if let Some(cache) = &self.cache {
                     let _ = cache.put(id, &body).await; // best-effort store
@@ -122,8 +172,10 @@ impl<C: MovieCache + Send + Sync + 'static> TmdbSource for CachingSource<C> {
                 if let Some(cache) = &self.cache
                     && let Ok(Some(compressed)) = cache.get(id).await
                 {
+                    self.stats.hit();
                     return decompress_body(&compressed);
                 }
+                self.stats.miss();
                 let body = self.inner.movie_body(id).await?; // paced; NotFound propagates
                 tmdb::parse_movie(&body)
             }
@@ -137,8 +189,14 @@ impl<C: MovieCache + Send + Sync + 'static> TmdbSource for CachingSource<C> {
                     .await
                     .map_err(|e| TmdbError::Cache(e.to_string()))?
                 {
-                    Some(compressed) => decompress_body(&compressed),
-                    None => Err(TmdbError::NotCached { id }),
+                    Some(compressed) => {
+                        self.stats.hit();
+                        decompress_body(&compressed)
+                    }
+                    None => {
+                        self.stats.miss();
+                        Err(TmdbError::NotCached { id })
+                    }
                 }
             }
         }

@@ -3,6 +3,10 @@
 //! via `pool.begin()`). Results flow back over a oneshot; progress is
 //! broadcast for the UI.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
 use crate::tmdb::MoviePayload;
 use jiff::Timestamp;
 use sqlx::sqlite::{SqliteArguments, SqlitePool};
@@ -81,25 +85,109 @@ pub struct DiffResult {
     pub deleted_sample: Vec<i64>,
 }
 
-/// Spawn the writer. Returns the job sender and the task handle.
+/// Writer batch statistics, shared (via `Arc`) so the crawl progress ticker
+/// can report the average batch size over its interval.
+pub struct BatchStats {
+    /// Total movies written across all batches since the last `take_avg`.
+    sum: AtomicU64,
+    /// Number of batches committed since the last `take_avg`.
+    count: AtomicU64,
+}
+
+impl Default for BatchStats {
+    fn default() -> Self {
+        Self {
+            sum: AtomicU64::new(0),
+            count: AtomicU64::new(0),
+        }
+    }
+}
+
+impl BatchStats {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Record a committed batch of `size` movies.
+    pub fn record(&self, size: usize) {
+        self.sum.fetch_add(size as u64, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Read-and-reset the window totals → the average batch size, or `None`
+    /// when no batch committed in the window.
+    pub fn take_avg(&self) -> Option<f64> {
+        let sum = self.sum.swap(0, Ordering::Relaxed);
+        let count = self.count.swap(0, Ordering::Relaxed);
+        (count > 0).then(|| sum as f64 / count as f64)
+    }
+}
+
+/// Spawn the writer. Returns the job sender, the batch-stats handle, and the
+/// task handle.
 pub fn spawn(
     pool: Pool<sqlx::Sqlite>,
     progress: broadcast::Sender<Progress>,
     max_seed_records: Option<u64>,
-) -> (mpsc::Sender<WriteJob>, JoinHandle<()>) {
-    let (tx, mut rx) = mpsc::channel::<WriteJob>(64);
+    write_batch: usize,
+    write_batch_idle_ms: u64,
+) -> (mpsc::Sender<WriteJob>, Arc<BatchStats>, JoinHandle<()>) {
+    let write_batch = write_batch.max(1);
+    // The channel must be able to supply a full buffer.
+    let (tx, mut rx) = mpsc::channel::<WriteJob>(write_batch.max(64));
+    let stats = Arc::new(BatchStats::new());
+    let stats2 = stats.clone();
+    let idle = Duration::from_millis(write_batch_idle_ms);
     let handle = tokio::spawn(async move {
         tracing::debug!("writer: started");
-        while let Some(job) = rx.recv().await {
-            let progress = progress.clone();
-            let result = handle_job(&pool, &progress, max_seed_records, job).await;
-            if let Err(e) = result {
-                tracing::error!(%e, "writer: job failed");
+        // `pending` holds a control job (SetMode / ApplySeedDiff / …) that
+        // interrupted a batch fill; it is handled before the next recv so FIFO
+        // order (and the batch barrier) is preserved.
+        let mut pending: Option<WriteJob> = None;
+        loop {
+            let job = match pending.take() {
+                Some(j) => j,
+                None => match rx.recv().await {
+                    Some(j) => j,
+                    None => break,
+                },
+            };
+            match job {
+                // Deliberate buffer: accumulate up to `write_batch` upserts,
+                // each additional pull bounded by `idle` (so a slow tail / the
+                // end of the crawl flushes a partial batch, not a full one).
+                WriteJob::UpsertMovie { payload, reply } => {
+                    let mut batch = vec![(*payload, reply)];
+                    while batch.len() < write_batch {
+                        match tokio::time::timeout(idle, rx.recv()).await {
+                            Ok(Some(WriteJob::UpsertMovie {
+                                payload,
+                                reply,
+                            })) => batch.push((*payload, reply)),
+                            Ok(Some(other)) => {
+                                pending = Some(other);
+                                break;
+                            }
+                            // Ok(None) = channel closed; Err(_) = idle elapsed.
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                    stats2.record(batch.len());
+                    if let Err(e) = upsert_movies(&pool, batch).await {
+                        tracing::error!(%e, "writer: upsert batch failed");
+                    }
+                }
+                other => {
+                    let progress = progress.clone();
+                    if let Err(e) =
+                        handle_job(&pool, &progress, max_seed_records, other).await
+                    {
+                        tracing::error!(%e, "writer: job failed");
+                    }
+                }
             }
         }
         tracing::debug!("writer: drained, exiting");
     });
-    (tx, handle)
+    (tx, stats, handle)
 }
 
 async fn handle_job(
@@ -142,9 +230,8 @@ async fn handle_job(
         WriteJob::SetMode { at, reply, .. } => {
             let _ = reply.send(set_mode(pool, &at).await);
         }
-        WriteJob::UpsertMovie { payload, reply } => {
-            let _ = reply.send(upsert_movie(pool, *payload).await);
-        }
+        // Upserts are batched in the writer loop (`spawn`), never routed here.
+        WriteJob::UpsertMovie { .. } => unreachable!("upserts are batched in spawn"),
     }
     Ok(())
 }
@@ -317,10 +404,17 @@ async fn set_mode(pool: &SqlitePool, at: &str) -> Result<(), String> {
 /// `tmdb_releases` via delete-then-insert (handles rows added *and* removed
 /// between fetches). Any mid-transaction error rolls back the whole movie,
 /// leaving it exactly as it was.
-async fn upsert_movie(pool: &SqlitePool, payload: MoviePayload) -> Result<(), String> {
+/// Apply one movie to an **open** transaction (no begin/commit): upsert the
+/// `tmdb_movies` row, then replace its `tmdb_releases` via delete-then-insert
+/// (handles rows added *and* removed between fetches). The caller owns the
+/// transaction — a batch commits them all at once, a single movie is a batch of
+/// one. Any error here rolls the whole open transaction back.
+async fn upsert_movie_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    payload: &MoviePayload,
+) -> Result<(), String> {
     let m = &payload.movie;
     let now = now_utc_str();
-    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
 
     sqlx::query(
         "INSERT INTO tmdb_movies (
@@ -374,13 +468,13 @@ async fn upsert_movie(pool: &SqlitePool, payload: MoviePayload) -> Result<(), St
     .bind(&m.backdrop_path)
     .bind(&m.details_json)
     .bind(&now)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .map_err(|e| e.to_string())?;
 
     sqlx::query("DELETE FROM tmdb_releases WHERE movie_id = ?1")
         .bind(m.id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -396,14 +490,44 @@ async fn upsert_movie(pool: &SqlitePool, payload: MoviePayload) -> Result<(), St
                 .bind(r.release_type)
                 .bind(&r.certification)
                 .bind(&r.note)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(|e| e.to_string())?;
         }
     }
 
-    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// A batch of movies under ONE transaction + ONE commit. Any apply error (or a
+/// failed commit) rolls the whole batch back, leaving every movie in it exactly
+/// as it was. Each movie's oneshot reply gets `Ok(())` on a successful commit,
+/// `Err` on rollback (so the crawler marks the whole batch failed). Returns the
+/// batch result for logging.
+pub(crate) async fn upsert_movies(
+    pool: &SqlitePool,
+    batch: Vec<(MoviePayload, oneshot::Sender<Result<(), String>>)>,
+) -> Result<(), String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let mut apply: Result<(), String> = Ok(());
+    for (payload, _) in batch.iter() {
+        if let Err(e) = upsert_movie_tx(&mut tx, payload).await {
+            apply = Err(e);
+            break;
+        }
+    }
+    let result = if apply.is_ok() {
+        tx.commit().await.map_err(|e| e.to_string())
+    } else {
+        apply
+    };
+    for (_, reply) in batch {
+        let _ = reply.send(match &result {
+            Ok(()) => Ok(()),
+            Err(e) => Err(e.clone()),
+        });
+    }
+    result
 }
 
 /// Format a timestamp as UTC ISO-8601 (second precision).

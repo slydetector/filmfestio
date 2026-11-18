@@ -316,12 +316,19 @@ async fn cancelled_token_skips_all_and_returns_promptly() {
 #[tokio::test]
 async fn progress_line_format() {
     let p = CrawlProgress::new(10);
-    let line = pool::progress_line(&p, 12.0);
+    let line = pool::progress_line(&p, 12.0, Some(8.0), Some(85.0));
     assert!(line.starts_with("crawl in progress: 0/10 (0%)"), "{line}");
     assert!(line.contains("rate="), "{line}");
     assert!(line.contains("eta="), "{line}");
-    assert!(
-        line.contains("ok=0 not_found=0 not_cached=0 failed=0 rate_limited=0"),
-        "{line}"
-    );
+    assert!(line.contains("ok=0 not_found=0 failed=0 rate_limited=0"), "{line}");
+    assert!(line.contains("batch_size=8.0"), "{line}");
+    assert!(line.contains("cache_hit=85.0%"), "{line}");
+}
+
+#[tokio::test]
+async fn progress_line_omits_batch_when_none() {
+    let p = CrawlProgress::new(10);
+    let line = pool::progress_line(&p, 12.0, None, None);
+    assert!(line.contains("batch_size=0.0"), "{line}");
+    assert!(line.contains("cache_hit=0.0%"), "{line}");
 }

@@ -4,7 +4,7 @@
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fs2::FileExt;
@@ -14,7 +14,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::config::Config;
-use crate::store::writer::{Progress, WriteJob};
+use crate::store::writer::{BatchStats, Progress, WriteJob};
 
 pub mod schema;
 pub mod writer;
@@ -70,6 +70,8 @@ pub struct Store {
     pub progress_tx: broadcast::Sender<Progress>,
     writer_tx: Mutex<Option<mpsc::Sender<WriteJob>>>,
     writer_join: Mutex<Option<JoinHandle<()>>>,
+    /// Average upsert-batch size, for the crawl progress ticker.
+    batch_stats: Arc<BatchStats>,
 }
 
 impl std::fmt::Debug for Store {
@@ -145,8 +147,13 @@ impl Store {
 
         // 4. Writer task.
         let (progress_tx, _progress_rx) = broadcast::channel(64);
-        let (writer_tx, writer_join) =
-            writer::spawn(pool.clone(), progress_tx.clone(), max_seed_records);
+        let (writer_tx, batch_stats, writer_join) = writer::spawn(
+            pool.clone(),
+            progress_tx.clone(),
+            max_seed_records,
+            cfg.write_batch,
+            cfg.write_batch_idle_ms,
+        );
 
         Ok(Self {
             data_dir: cfg.data_dir.clone(),
@@ -156,6 +163,7 @@ impl Store {
             progress_tx,
             writer_tx: Mutex::new(Some(writer_tx)),
             writer_join: Mutex::new(Some(writer_join)),
+            batch_stats,
         })
     }
 
@@ -171,14 +179,25 @@ impl Store {
     }
 
     /// A clone of the job sender (short-lived, per job). The seed pipeline uses it.
+    /// Once the store is closed the sender has been taken out; we then hand back
+    /// a *disconnected* sender so a late `send` from a still-running pipeline fails
+    /// cleanly (`Channel` error) instead of panicking on a closed store.
     #[allow(dead_code)]
     pub fn writer_tx(&self) -> mpsc::Sender<WriteJob> {
         self.writer_tx
             .lock()
             .unwrap()
-            .as_ref()
-            .expect("store closed")
             .clone()
+            .unwrap_or_else(|| {
+                let (tx, _rx) = mpsc::channel(1);
+                drop(_rx);
+                tx
+            })
+    }
+
+    /// The writer's batch-stats handle (for the crawl progress ticker).
+    pub fn batch_stats(&self) -> Arc<BatchStats> {
+        self.batch_stats.clone()
     }
 
     /// Progress UI.
@@ -251,7 +270,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::cache::CacheMode;
-    use crate::store::writer::{DiffResult, SeedRow};
+    use crate::store::writer::{upsert_movies, DiffResult, SeedRow};
     use crate::tmdb::{MovieCols, MoviePayload, ReleaseRow};
 
     fn test_cfg(dir: &Path) -> Config {
@@ -266,6 +285,8 @@ mod tests {
             tmdb_retries: 5,
             tmdb_progress_interval_secs: 10,
             tmdb_crawl_limit: None,
+            write_batch: 1,
+            write_batch_idle_ms: 0,
             tmdb_cache_mode: CacheMode::Off,
             tmdb_cache_url: "redis://127.0.0.1:6379/0".into(),
         }
@@ -689,6 +710,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n401, 1, "following upsert committed");
+        s.close().await.unwrap();
+    }
+
+    /// `upsert_movies` commits the whole batch on success, and rolls back the
+    /// whole batch (every movie) when any one movie fails mid-batch.
+    #[tokio::test]
+    async fn upsert_movies_is_all_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
+
+        // Success: both movies commit, both replies Ok.
+        let (t1, r1) = tokio::sync::oneshot::channel();
+        let (t2, r2) = tokio::sync::oneshot::channel();
+        let ok_batch = vec![
+            (movie_payload(101, "A"), t1),
+            (movie_payload(102, "B"), t2),
+        ];
+        assert!(upsert_movies(&s.pool(), ok_batch).await.is_ok());
+        assert!(r1.await.unwrap().is_ok());
+        assert!(r2.await.unwrap().is_ok());
+
+        // Failure: the second movie has a duplicate release (PK conflict) → the
+        // whole batch rolls back → neither movie is present, both replies Err.
+        let (t3, r3) = tokio::sync::oneshot::channel();
+        let (t4, r4) = tokio::sync::oneshot::channel();
+        let mut bad = movie_payload(104, "D");
+        let dup = ReleaseRow {
+            country: "FR".into(),
+            release_date: "2022-01-10".into(),
+            release_type: 1,
+            certification: "".into(),
+            note: "".into(),
+        };
+        bad.releases = vec![dup.clone(), dup];
+        let bad_batch = vec![
+            (movie_payload(103, "C"), t3),
+            (bad, t4),
+        ];
+        assert!(upsert_movies(&s.pool(), bad_batch).await.is_err());
+        assert!(r3.await.unwrap().is_err());
+        assert!(r4.await.unwrap().is_err());
+
+        for id in [101i64, 102, 103, 104] {
+            let n: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM tmdb_movies WHERE id = ?1")
+                    .bind(id)
+                    .fetch_one(&s.pool())
+                    .await
+                    .unwrap();
+            if id == 101 || id == 102 {
+                assert_eq!(n, 1, "movie {id} should be present");
+            } else {
+                assert_eq!(n, 0, "movie {id} should be rolled back");
+            }
+        }
         s.close().await.unwrap();
     }
 }

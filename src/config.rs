@@ -12,6 +12,8 @@
 //! | `FILMFEST_TMDB_RETRIES`     | `5`           | Retries per id for 429/5xx/network before counting it failed |
 //! | `FILMFEST_TMDB_PROGRESS_INTERVAL_SECS` | `10`  | Log-ticker interval; `0` = off |
 //! | `FILMFEST_TMDB_CRAWL_LIMIT`  | (unset = all) | Dev/testing: cap items crawled per run (overrides per-run `limit` only if that is absent) |
+//! | `FILMFEST_WRITE_BATCH`       | `100`         | Writer: max movies per SQLite transaction (deliberate buffer, committed together) |
+//! | `FILMFEST_WRITE_BATCH_IDLE_MS` | `5`         | Writer: flush a partial batch after this much idle time (so slow tails don't stall) |
 //!
 //! Logging: `RUST_LOG` only (default `filmfest=debug`) — no project-specific variable.
 
@@ -39,6 +41,14 @@ pub struct Config {
     /// Dev/testing cap on items crawled per run. A per-run `limit` (from the
     /// `start-crawl` action) takes precedence when present.
     pub tmdb_crawl_limit: Option<u64>,
+
+    // Writer batching (M2.I8): deliberate buffer, committed per transaction.
+    /// Max movies per SQLite transaction. The writer accumulates up to this
+    /// many upserts, then commits them together (amortizes the commit).
+    pub write_batch: usize,
+    /// Flush a partial batch after this many idle ms (so a slow tail / the end
+    /// of the crawl doesn't stall waiting for a full batch).
+    pub write_batch_idle_ms: u64,
 
     // Response cache (M2.I7).
     /// Default cache mode: `off` | `auto` | `only`. A per-run `cache` (from
@@ -71,6 +81,8 @@ impl Config {
         let tmdb_progress_interval_secs =
             parse_u64(look, "FILMFEST_TMDB_PROGRESS_INTERVAL_SECS", 10)?;
         let tmdb_crawl_limit = parse_opt_u64(look, "FILMFEST_TMDB_CRAWL_LIMIT")?;
+        let write_batch = parse_usize(look, "FILMFEST_WRITE_BATCH", 100)?;
+        let write_batch_idle_ms = parse_u64(look, "FILMFEST_WRITE_BATCH_IDLE_MS", 5)?;
         let tmdb_cache_mode = look("FILMFEST_TMDB_CACHE")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
@@ -95,6 +107,8 @@ impl Config {
             tmdb_retries,
             tmdb_progress_interval_secs,
             tmdb_crawl_limit,
+            write_batch,
+            write_batch_idle_ms,
             tmdb_cache_mode,
             tmdb_cache_url,
         })
@@ -118,6 +132,8 @@ impl Default for Config {
             tmdb_retries: 1,
             tmdb_progress_interval_secs: 0,
             tmdb_crawl_limit: None,
+            write_batch: 1,
+            write_batch_idle_ms: 0,
             tmdb_cache_mode: CacheMode::default(),
             tmdb_cache_url: "redis://127.0.0.1:6379/0".into(),
         }
@@ -269,6 +285,8 @@ mod tests {
         assert_eq!(c.tmdb_retries, 5);
         assert_eq!(c.tmdb_progress_interval_secs, 10);
         assert_eq!(c.tmdb_crawl_limit, None);
+        assert_eq!(c.write_batch, 100);
+        assert_eq!(c.write_batch_idle_ms, 5);
         assert_eq!(c.tmdb_cache_mode, CacheMode::Off);
         assert_eq!(c.tmdb_cache_url, "redis://127.0.0.1:6379/0");
     }
@@ -282,6 +300,8 @@ mod tests {
             ("FILMFEST_TMDB_RETRIES", "2"),
             ("FILMFEST_TMDB_PROGRESS_INTERVAL_SECS", "0"),
             ("FILMFEST_TMDB_CRAWL_LIMIT", "500"),
+            ("FILMFEST_WRITE_BATCH", "50"),
+            ("FILMFEST_WRITE_BATCH_IDLE_MS", "20"),
             ("FILMFEST_TMDB_CACHE", "readwrite"),
             ("FILMFEST_TMDB_CACHE_URL", "redis://valkey:6379/0"),
         ])
@@ -291,6 +311,8 @@ mod tests {
         assert_eq!(c.tmdb_retries, 2);
         assert_eq!(c.tmdb_progress_interval_secs, 0);
         assert_eq!(c.tmdb_crawl_limit, Some(500));
+        assert_eq!(c.write_batch, 50);
+        assert_eq!(c.write_batch_idle_ms, 20);
         assert_eq!(c.tmdb_cache_mode, CacheMode::ReadWrite);
         assert_eq!(c.tmdb_cache_url, "redis://valkey:6379/0");
     }
