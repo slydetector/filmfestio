@@ -184,15 +184,11 @@ impl Store {
     /// cleanly (`Channel` error) instead of panicking on a closed store.
     #[allow(dead_code)]
     pub fn writer_tx(&self) -> mpsc::Sender<WriteJob> {
-        self.writer_tx
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| {
-                let (tx, _rx) = mpsc::channel(1);
-                drop(_rx);
-                tx
-            })
+        self.writer_tx.lock().unwrap().clone().unwrap_or_else(|| {
+            let (tx, _rx) = mpsc::channel(1);
+            drop(_rx);
+            tx
+        })
     }
 
     /// The writer's batch-stats handle (for the crawl progress ticker).
@@ -270,7 +266,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::cache::CacheMode;
-    use crate::store::writer::{upsert_movies, DiffResult, SeedRow};
+    use crate::store::writer::{DiffResult, SeedRow, upsert_movies};
     use crate::tmdb::{MovieCols, MoviePayload, ReleaseRow};
 
     fn test_cfg(dir: &Path) -> Config {
@@ -723,10 +719,7 @@ mod tests {
         // Success: both movies commit, both replies Ok.
         let (t1, r1) = tokio::sync::oneshot::channel();
         let (t2, r2) = tokio::sync::oneshot::channel();
-        let ok_batch = vec![
-            (movie_payload(101, "A"), t1),
-            (movie_payload(102, "B"), t2),
-        ];
+        let ok_batch = vec![(movie_payload(101, "A"), t1), (movie_payload(102, "B"), t2)];
         assert!(upsert_movies(&s.pool(), ok_batch).await.is_ok());
         assert!(r1.await.unwrap().is_ok());
         assert!(r2.await.unwrap().is_ok());
@@ -744,21 +737,17 @@ mod tests {
             note: "".into(),
         };
         bad.releases = vec![dup.clone(), dup];
-        let bad_batch = vec![
-            (movie_payload(103, "C"), t3),
-            (bad, t4),
-        ];
+        let bad_batch = vec![(movie_payload(103, "C"), t3), (bad, t4)];
         assert!(upsert_movies(&s.pool(), bad_batch).await.is_err());
         assert!(r3.await.unwrap().is_err());
         assert!(r4.await.unwrap().is_err());
 
         for id in [101i64, 102, 103, 104] {
-            let n: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM tmdb_movies WHERE id = ?1")
-                    .bind(id)
-                    .fetch_one(&s.pool())
-                    .await
-                    .unwrap();
+            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tmdb_movies WHERE id = ?1")
+                .bind(id)
+                .fetch_one(&s.pool())
+                .await
+                .unwrap();
             if id == 101 || id == 102 {
                 assert_eq!(n, 1, "movie {id} should be present");
             } else {

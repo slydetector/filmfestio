@@ -320,7 +320,10 @@ async fn progress_line_format() {
     assert!(line.starts_with("crawl in progress: 0/10 (0%)"), "{line}");
     assert!(line.contains("rate="), "{line}");
     assert!(line.contains("eta="), "{line}");
-    assert!(line.contains("ok=0 not_found=0 failed=0 rate_limited=0"), "{line}");
+    assert!(
+        line.contains("ok=0 not_found=0 failed=0 rate_limited=0"),
+        "{line}"
+    );
     assert!(line.contains("batch_size=8.0"), "{line}");
     assert!(line.contains("cache_hit=85.0%"), "{line}");
 }

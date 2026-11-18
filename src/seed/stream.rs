@@ -23,8 +23,8 @@ use jiff::civil::Date;
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::{FramedRead, LinesCodec};
-use tokio_util::sync::CancellationToken;
 use tokio_util::io::StreamReader;
+use tokio_util::sync::CancellationToken;
 
 use crate::seed::acquire::{self, AcquireError, DownloadOpts};
 use crate::seed::dates;

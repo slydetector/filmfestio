@@ -276,7 +276,10 @@ impl Daemon {
         let cache_stats = Arc::new(CacheStats::new());
         // Build the fetch source (live client, or a caching decorator). In
         // `only` mode there is no API, so `validate_key` is a no-op.
-        let source = match self.build_source(effective_cache, cache_stats.clone()).await {
+        let source = match self
+            .build_source(effective_cache, cache_stats.clone())
+            .await
+        {
             Ok(s) => s,
             Err(e) => {
                 self.finish_failed(started, self.crawl.cache_mode).await;
@@ -490,7 +493,10 @@ impl Daemon {
                 }
                 let avg_batch = batch_stats.take_avg();
                 let cache_hit = cache_stats.take_hit_rate();
-                tracing::info!("{}", pool::progress_line(&progress2, rate, avg_batch, cache_hit));
+                tracing::info!(
+                    "{}",
+                    pool::progress_line(&progress2, rate, avg_batch, cache_hit)
+                );
             }
         })
     }

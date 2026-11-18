@@ -40,6 +40,13 @@ pub enum TmdbError {
     /// 5xx — transient server error; retry with backoff.
     #[error("TMDB server error (HTTP {status})")]
     Server { status: u16 },
+    /// 422 — the `/movie/changes` date range is too wide (TMDB accepts at most
+    /// a 14-day window). A clear, non-silent failure — not an empty list.
+    #[error("TMDB /movie/changes: date range too wide (HTTP 422)")]
+    InvalidRange,
+    /// A non-2xx status no other variant covers (e.g. 400, 404).
+    #[error("TMDB HTTP {status}")]
+    Http { status: u16 },
     /// Connection-level failure (DNS, reset, timeout).
     #[error("network error: {0}")]
     Network(String),
@@ -121,6 +128,15 @@ pub struct MovieCols {
 pub struct MoviePayload {
     pub movie: MovieCols,
     pub releases: Vec<ReleaseRow>,
+}
+
+/// The change-ids for one complete UTC day (unique — a day's list has one entry
+/// per changed movie), plus how many list pages were fetched (feeds the
+/// enumeration's total page count).
+#[derive(Debug, Clone)]
+pub struct ChangedIdsForDay {
+    pub ids: Vec<i64>,
+    pub pages: u32,
 }
 
 /// The client. `base` is injectable so tests point it at the stub. Holds the
@@ -214,6 +230,65 @@ impl TmdbClient {
             }
             s => Err(TmdbError::Server { status: s }),
         }
+    }
+
+    /// The change-ids for one complete **UTC calendar day** (`utc_day`,
+    /// `YYYY-MM-DD`). Pages
+    /// `/movie/changes?language=en-US&include_image_language=null&start_date=
+    /// {utc_day}&end_date={utc_day}&page=N` to completion, returning the id list
+    /// (in order — a day's list is unique) + the page count.
+    ///
+    /// This method is the boundary that maps our "complete UTC day D" to
+    /// TMDB's date params. Today that mapping is the identity — the list
+    /// endpoint's `start_date`/`end_date` are UTC calendar days (verified: a
+    /// future day returns 0, the current day its partial changes, the prior
+    /// day its complete changes). If TMDB's convention changes, only this
+    /// method changes; no code outside it does TMDB date math.
+    pub async fn changed_ids_for_day(&self, utc_day: &str) -> Result<ChangedIdsForDay, TmdbError> {
+        let mut ids: Vec<i64> = Vec::new();
+        let mut page = 1;
+        let mut pages = 0;
+        loop {
+            self.limiter.acquire().await;
+            let url = format!(
+                "{}/movie/changes?language=en-US&include_image_language=null&start_date={utc_day}&end_date={utc_day}&page={page}&api_key={}",
+                self.base, self.api_key
+            );
+            let resp = self
+                .http
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| TmdbError::Network(e.to_string()))?;
+            let status = resp.status().as_u16();
+            let body = match status {
+                401 | 403 => return Err(TmdbError::Auth { status }),
+                422 => return Err(TmdbError::InvalidRange),
+                429 => {
+                    let retry_after = parse_retry_after(resp).await;
+                    return Err(TmdbError::RateLimited { retry_after });
+                }
+                s if (500..600).contains(&s) => return Err(TmdbError::Server { status: s }),
+                s if (200..300).contains(&s) => resp
+                    .text()
+                    .await
+                    .map_err(|e| TmdbError::Network(e.to_string()))?,
+                s => return Err(TmdbError::Http { status: s }),
+            };
+            let raw: RawChangesPage =
+                serde_json::from_str(&body).map_err(|e| TmdbError::BadBody(e.to_string()))?;
+            // A single day's list is unique (one entry per changed movie —
+            // verified); cross-day dedup lives in `enumerate`.
+            for entry in raw.results {
+                ids.push(entry.id);
+            }
+            pages += 1;
+            if page >= raw.total_pages.max(1) {
+                break;
+            }
+            page += 1;
+        }
+        Ok(ChangedIdsForDay { ids, pages })
     }
 }
 
@@ -430,4 +505,20 @@ struct RawEntry {
     certification: Option<String>,
     #[serde(default)]
     note: Option<String>,
+}
+
+/// `/movie/changes` list page: we only need the per-entry `id` and the paging
+/// bound (`total_pages`). Unknown fields (change_key, time, data, …) ignored.
+#[derive(Deserialize)]
+struct RawChangesPage {
+    #[serde(default)]
+    total_pages: i32,
+    #[serde(default)]
+    results: Vec<RawChangeEntry>,
+}
+
+#[derive(Deserialize)]
+struct RawChangeEntry {
+    #[serde(default)]
+    id: i64,
 }

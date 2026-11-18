@@ -251,7 +251,7 @@ CREATE TABLE app_state (
   crawl_finished_at       TEXT,
   movies_ok               INTEGER NOT NULL DEFAULT 0,
   -- CDC (P2 §4, §7)
-  cdc_cursor              TEXT,                         -- last fully-processed day
+  cdc_processed_through              TEXT,                         -- last fully-processed UTC day
   cdc_last_run_at         TEXT,
   cdc_last_run_status     TEXT,                         -- 'ok' | 'failed' | 'aborted'
   cdc_last_run_ids        INTEGER,

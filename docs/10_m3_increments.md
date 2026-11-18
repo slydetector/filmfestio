@@ -35,13 +35,25 @@ on re-fetch**. The 404 is the single, authoritative deletion signal — no
 seed-diff, no official-export dependency. `tmdb_releases.movie_id … ON DELETE
 CASCADE`, so deleting a `tmdb_movies` row removes its release rows.
 
-**Cursor (the correctness core).** `app_state.cdc_cursor` = `YYYY-MM-DD` of
-the last day fully processed. Each run enumerates `(cursor, today]` one
-calendar day at a time (oldest first), re-fetches every id, and advances the
-cursor to `window_end` **only when the run completes without aborting**. Per-id
-`5xx` failures are counted + logged and do **not** block the advance (a rare
-transient miss; the movie re-fetches on its next change). A `401/403` (bad key)
-aborts the run → cursor untouched → the next run re-does the window (idempotent).
+**Processed-through (the correctness core) — all day dates are UTC.** `app_state.cdc_processed_through`
+(Rust: `cdc_processed_through_utc`, a `YYYY-MM-DD` **UTC** calendar date) is the last UTC day
+fully processed. Each run enumerates `(cdc_processed_through_utc, yesterday_utc]` — **complete
+UTC days only**, never the partial current day — oldest first, re-fetches every
+id, and advances `cdc_processed_through_utc` to `yesterday_utc` **only when the run completes
+without aborting**. **Every date-typed field/variable in the CDC is suffixed
+`_utc`** (`start_date_utc`, `end_date_utc`, `today_utc`, `yesterday_utc`,
+`end_day_utc`, `window_start_utc`, `window_end_utc`, `cdc_processed_through_utc`) so a UTC date
+is obvious at the call site. **Why "yesterday," in UTC:** "today" (UTC) is a
+*partial* day until it rolls over, so we process the last *complete* UTC day
+(`yesterday_utc = today_utc − 1`) — a by-design **1-day lag**, no duplicated work
+(a day is fetched exactly once, when it is complete). **All day math uses the
+UTC clock — the host's timezone is deliberately ignored** (the endpoint's
+`start_date`/`end_date` are UTC calendar days — verified live). UTC midnight ≠
+local midnight (e.g. US/Central: UTC midnight = 18:00 CST; so the 00:30 UTC
+fire is 18:30 CST). Per-id `5xx` failures are counted + logged and do **not**
+block the advance (a rare transient miss; the movie re-fetches on its next
+change). A `401/403` (bad key) aborts the run → cursor untouched → the next run
+re-does the window (idempotent).
 
 **Milestone acceptance criteria (the contract).** Coarse statements only —
 operational detail lives in the increment ACs, which cite these by number.
@@ -49,10 +61,9 @@ operational detail lives in the increment ACs, which cite these by number.
 - M3.1 Build clean: release build, `cargo fmt --check`, clippy `-D warnings`,
   all tests pass.
 - M3.2 Enumerator: a 1-day window pages `/3/movie/changes` to completion and
-  returns a deduped id list; a `(cursor, today]` range is the oldest-first
-  concatenation of per-day lists, deduped; `limit` bounds; `dry-run` reports
-  the count without touching the detail endpoint; a `422` (> 14 days) is a
-  clear error, not a silent empty.
+  returns a deduped id list; a `(cursor, yesterday]` range (complete days only)
+  is the oldest-first concatenation of per-day lists, deduped; `limit` bounds; a `422` (> 14 days) is a clear error, not a silent
+  empty.
 - M3.3 Cache `Refresh` mode: a 200 overwrites the entry (write-through); a 404
   `DEL`s the entry (subsequent read is a miss). Crawl's `readwrite` behavior is
   unchanged (regression).
@@ -61,23 +72,24 @@ operational detail lives in the increment ACs, which cite these by number.
   no-op (idempotent).
 - M3.5 A CDC run re-fetches every enumerated id unconditionally: `200 → upsert`
   (`updated_by='cdc'`), `404 → delete`, `429/5xx → backoff`, `401/403 → abort`.
-- M3.6 The cursor advances to `window_end` only on a completed (non-aborted)
-  run; a failed/aborted run leaves it untouched (the next run re-does the
-  window).
+- M3.6 The cursor advances to `yesterday` (the last complete day) only on a
+  completed (non-aborted) run; a failed/aborted run leaves it untouched (the
+  next run re-does the window).
 - M3.7 A CDC run records a `tmdb_runs` row (`kind='cdc'`) with
   `window_start`/`window_end`, `ids`, `upserts`, `deletions`, `deleted_ids`,
   `not_found`, `failures`, `duration_ms`, `detail`; `app_state.cdc_*` rollups
   set on success.
-- M3.8 The scheduler fires daily at `FILMFEST_CDC_TIME` (default 08:30 UTC); a
-  missed fire just widens the catch-up window (day-by-day); firing more often
-  is safe (idempotent).
+- M3.8 The scheduler fires daily at `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY`
+  (default `30m`) — a delay after UTC midnight (18:00 CST). A missed fire just
+  widens the catch-up window (day-by-day); firing more often is safe
+  (idempotent).
 - M3.9 `Mode::Cdc` is single-flight (a second `force-cdc` while Cdc → 409;
-  Paused blocks it); `POST /api/actions/force-cdc` (`limit`, `dry-run`);
+  Paused blocks it); `POST /api/actions/force-cdc` (`limit`);
   `/api/status` exposes the cdc cursor + days of lag + last-run summary;
   `/api/runs?kind=cdc`.
 - M3.10 Catch-up: an N-day gap (old cursor) is processed as N sequential 1-day
-  windows, oldest first, and converges (all ids upserted/deleted, cursor
-  advances to today).
+  windows (complete days only), oldest first, and converges (all ids
+  upserted/deleted, cursor advances to yesterday).
 - M3.11 Full M3 pass: every M3 criterion in `07_plan.md` re-verified
   end-to-end (the README lists the exact command per criterion).
 
@@ -86,9 +98,10 @@ operational detail lives in the increment ACs, which cite these by number.
 ## I1 — CDC enumerator (the changes stream)
 
 **Purpose:** the CDC "planner" — but it reads the **API**, not the DB. Page
-`/3/movie/changes?start_date=D&end_date=D` for each day in `(cursor, today]`
-(oldest first), return a deduped id list + the window bounds. No writer or pool
-changes. Pure API paging + a day loop, testable against a stub.
+`/3/movie/changes?start_date={utc_day}&end_date={utc_day}` for each **UTC day** in
+`(cdc_processed_through_utc, yesterday_utc]` (oldest first), return a deduped id list + the window
+bounds (`window_start_utc`/`window_end_utc`). No writer or pool changes. Pure API
+paging + a day loop, testable against a stub.
 
 **Files:** `src/tmdb.rs` (a `TmdbClient::changes_day` method), `src/cdc/mod.rs`
 (the `enumerate` day-loop), tests in `tests/cdc_enumerator.rs` (stub HTTP, reuse
@@ -96,19 +109,33 @@ the shared `Stub`).
 
 **Design**
 
-- *Client* — `TmdbClient::changes_day(date: &str) -> Result<Vec<i64>, TmdbError>`:
-  page `GET /movie/changes?language=en-US&include_image_language=null&start_date=D&end_date=D&page=N`
-  until `page == total_pages`, collecting `results[].id`. Dedupe within the day.
-  Each page is an API call → paced through the shared token bucket (there are
-  only ~100 pages/day). A non-2xx other than the handled set classifies as
-  `TmdbError` (a `422` → a clear `InvalidRange` variant, not a silent empty).
-- *Day loop* — `enumerate(client, cursor: &str, today: &str, opts)
-  -> Result<EnumResult, …>`: for `D` in `cursor+1 ..= today` (oldest first),
-  `changes_day(D)`; concatenate (preserving day order) + dedupe across days
-  (an id changed on two days is fetched once). `opts.limit` caps the final list;
-  `opts.dry_run` returns the count only (no ids, no detail endpoint).
-  `EnumResult { ids, total, pages, window_start, window_end, dry_run }`.
-- *Cursor read* — `cursor` comes from `app_state.cdc_cursor`; if `NULL` (no
+- *UTC day model (module doc comment in `src/cdc/mod.rs`)* — the module carries
+  a short doc comment stating the model (see the Cursor section): all day dates
+  are **UTC calendar days** (host TZ deliberately ignored); TMDB's list-endpoint
+  `start_date`/`end_date` are UTC days (verified); we process the last *complete*
+  UTC day (`yesterday_utc`), a 1-day lag by design; UTC midnight ≠ local midnight
+  (e.g. US/Central: UTC midnight = 18:00 CST). This is the "simple explanation"
+  a reader needs before touching the dates.
+- *Client* — `TmdbClient::changed_ids_for_day(utc_day: &str) -> Result<ChangedIdsForDay, TmdbError>`
+  (`ChangedIdsForDay { ids, pages }`): `utc_day` is a `YYYY-MM-DD` **UTC** calendar date; page
+  `GET /movie/changes?language=en-US&include_image_language=null&start_date={utc_day}&end_date={utc_day}&page=N`
+  (TMDB's param names are fixed; the `_utc` suffix is on our variable) until
+  `page == total_pages`, collecting `results[].id` in order. **No within-day dedup** — a
+  single day's list is already unique (TMDB returns one entry per changed movie per day,
+  verified across 5 days); cross-day dedup lives in the day loop. Each page is an API call
+  → paced through the shared token bucket (~100 pages/day).
+  A non-2xx other than the handled set classifies as `TmdbError` (a `422` → a
+  clear `InvalidRange` variant, not a silent empty).
+- *Day loop* — `enumerate(client, cdc_processed_through_utc: &str, end_day_utc: &str, opts)
+  -> Result<EnumResult, …>`: for `utc_day in cdc_processed_through_utc+1 ..= end_day_utc`
+  (oldest first), `changes_day(utc_day)`; concatenate (preserving day order) +
+  dedupe across days (an id changed on two days is fetched once). `end_day_utc`
+  is the last **complete** UTC day — the caller passes
+  `yesterday_utc = today_utc − 1`; the partial current day is excluded by
+  construction (its changes land the next day). `opts.limit` caps the final
+  list. `EnumResult { ids, total, pages, window_start_utc, window_end_utc }`
+  with `window_end_utc = end_day_utc`.
+- *Processed-through read* — `cdc_processed_through_utc` comes from `app_state.cdc_processed_through`; if `NULL` (no
   bootstrap/crawl yet) → a clear error ("run a crawl before cdc"), the day loop
   never starts.
 - The id list is the CDC's `total` (for progress/ETA), materialized like M2's
@@ -118,14 +145,14 @@ the shared `Stub`).
 
 - I1.1 Stub `changes_day` for a day spanning 2.5 pages (250 ids) → all 250
   deduped ids, pages fetched until `total_pages`. *(M3.2)*
-- I1.2 Stub a 3-day range (`cursor = D-3`, `today = D`) → the concat of
-  `D-2`, `D-1`, `D`'s ids, deduped, oldest-first (`D-2`'s ids before `D-1`'s
-  before `D`'s). *(M3.2, M3.10)*
+- I1.2 Stub a 3-day gap (`cdc_processed_through_utc = D-3`, `end_day_utc = D-1`) → the concat of
+  `D-2`, `D-1` (the complete days), deduped, oldest-first (`D-2`'s ids before
+  `D-1`'s); the partial current day `D` is **not** included. *(M3.2, M3.10)*
 - I1.3 Stub `422` (a > 14-day single window) → a clear `TmdbError::InvalidRange`,
   not an empty list. *(M3.2)*
-- I1.4 `limit 50` → 50 ids; `dry-run` → the count, with **zero** detail-endpoint
-  calls (the enumerator only calls `/movie/changes`). *(M3.2)*
-- I1.5 `cdc_cursor` is `NULL` → a clear "run a crawl before cdc" error; the day
+- I1.4 `limit 50` → 50 ids; the enumerator only calls `/movie/changes` (never
+  a detail endpoint). *(M3.2)*
+- I1.5 `cdc_processed_through` is `NULL` → a clear "run a crawl before cdc" error; the day
   loop does not start. *(M3.6)*
 
 ---
@@ -194,25 +221,27 @@ completed (non-aborted) run. M3's correctness core.
 
 **Files:** `src/cdc/mod.rs` (the `run` orchestration + `CdcReport`),
 `src/state.rs` (`run_cdc` + `record_cdc` + a `finish_cdc_failed`),
-`src/store/mod.rs` (`get_cdc_cursor` / `set_cdc_cursor`), tests in
+`src/store/mod.rs` (`get_cdc_processed_through` / `set_cdc_processed_through`), tests in
 `tests/cdc_pipeline.rs` (stub HTTP + a real writer over temp SQLite).
 
 **Design**
 
-- *Report* — `CdcReport { window_start, window_end, ids, upserts, deletions,
+- *Report* — `CdcReport { window_start_utc, window_end_utc, ids, upserts, deletions,
   deleted_sample, not_found, failures, duration_ms, aborted }` — the single
   source for the run row, logs, and the API response (mirrors `CrawlReport`).
-- *`run_cdc(limit)`* (caller has called `begin_cdc`): (1) read `cdc_cursor`
+- *`run_cdc(limit)`* (caller has called `begin_cdc`): (1) read `cdc_processed_through`
   (`NULL` → `CdcRunError::NoCursor`); (2) `validate_key` (fail fast); (3)
-  `enumerate` (I1) → id list + `window_start`/`window_end`; (4) build the
-  source in **`Refresh`** mode (the CDC cache mode is fixed — `Refresh` — not a
-  per-run choice; a `Readwrite`-style hit-serve would be stale); (5) run the
-  pool (I5-style) over the list with `delete_on_404=true`; (6) build the
-  `CdcReport`; (7) if the run **completed without aborting**, atomically
-  `set_cdc_cursor(window_end)` + the `tmdb_runs` row + `app_state.cdc_*`
-  rollups; on an abort (bad key, run error), record the run row `status='failed'`
-  and leave the cursor; (8) return to `Steady`.
-- *Cursor advance* — `UPDATE app_state SET cdc_cursor=? … WHERE id=1` in the
+  compute `end_day_utc = yesterday_utc = today_utc − 1` (the last complete UTC
+  day) and `enumerate` (I1) → id list + `window_start_utc`/`window_end_utc`
+  (with `window_end_utc = end_day_utc`); (4)
+  build the source in **`Refresh`** mode (the CDC cache mode is fixed —
+  `Refresh` — not a per-run choice; a `Readwrite`-style hit-serve would be
+  stale); (5) run the pool (I5-style) over the list with `delete_on_404=true`;
+  (6) build the `CdcReport`; (7) if the run **completed without aborting**,
+  atomically `set_cdc_processed_through_utc(window_end_utc)` + the `tmdb_runs` row +
+  `app_state.cdc_*` rollups; on an abort (bad key, run error), record the run
+  row `status='failed'` and leave the cursor; (8) return to `Steady`.
+- *Cursor advance* — `UPDATE app_state SET cdc_processed_through=? … WHERE id=1` in the
   **same transaction** as the `tmdb_runs` insert + `cdc_last_run_*` rollups
   (one commit). Advanced only when `!aborted`. A crash/kill before the commit →
   cursor unchanged → the next run re-enumerates the same window (idempotent
@@ -222,28 +251,20 @@ completed (non-aborted) run. M3's correctness core.
   `done/total (pct) rate eta upserts=N deletions=N failed=N` and a final summary
   line. `not_found` is unused in CDC (a 404 is a deletion); it stays in the
   struct for the crawl.
-- *Dry-run* — `enumerate(dry_run=true)` returns per-day counts + the id total;
-  `run_cdc` returns before the pool (no fetch, no cursor, no run row). The
-  `force-cdc` dry-run also reports the would-be 404 set is **not** known until
-  the fetch (the 404 list is only known after re-fetching); dry-run reports
-  enumeration counts only.
-
 **Acceptance criteria**
 
 - I3.1 Stub 3 ids (2 return 200, 1 returns 404) → 2 upserted
   (`updated_by='cdc'`), 1 deleted, a `tmdb_runs` row `kind='cdc'` with the right
-  `ids/upserts/deletions`, `app_state.cdc_cursor` advanced to `window_end`.
-  *(M3.5, M3.7)*
+  `ids/upserts/deletions`, `app_state.cdc_processed_through` advanced to `yesterday_utc`
+  (`window_end_utc`). *(M3.5, M3.7)*
 - I3.2 Stub 401 on the first request → the run aborts; the run row
-  `status='failed'`; `cdc_cursor` **unchanged** (a restart re-runs the window).
+  `status='failed'`; `cdc_processed_through` **unchanged** (a restart re-runs the window).
   *(M3.6, M3.7)*
-- I3.3 Cursor 3 days old → the run processes 3 sequential 1-day windows,
-  upserts/deletes all, cursor → today. *(M3.10)*
+- I3.3 Cursor 3 days old → the run processes the complete days up to yesterday,
+  upserts/deletes all, cursor → yesterday. *(M3.10)*
 - I3.4 With the progress interval short, the run logs a
   `cdc in progress: done/total (pct) rate eta upserts=… deletions=… failed=…`
   line per tick + a final summary; `0` disables the ticker. *(M3.7)*
-- I3.5 `force-cdc` `dry-run` → enumerates, returns per-day counts + total,
-  writes nothing (no cursor change, no run row, no detail fetch). *(M3.9)*
 
 ---
 
@@ -265,23 +286,28 @@ scheduler when `FILMFEST_CDC_ENABLED`).
   Steady→Cdc→Steady; single-flight (a second `force-cdc` while Cdc, or a
   scheduler fire while Cdc, → 409 / skipped). Paused blocks a new cdc.
   `begin_cdc` is the atomic Steady→Cdc (mirrors `begin_crawl`).
-- *Config* — `FILMFEST_CDC_ENABLED` (default `false`), `FILMFEST_CDC_TIME`
-  (default `08:30`), `FILMFEST_CDC_RATE` (default `15`), `FILMFEST_CDC_WORKERS`
+- *Config* — `FILMFEST_CDC_ENABLED` (default `false`),
+  `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` (default `30m` — human-friendly
+  duration: `30m`, `2h30m`, …; `0 ≤ d < 24h`), `FILMFEST_CDC_RATE` (default
+  `15`), `FILMFEST_CDC_WORKERS`
   (default `8`). A `CdcConfig` struct (mirrors `CrawlConfig`). Parsed + validated
   in `Config::from_env`.
 - *Scheduler* — when `FILMFEST_CDC_ENABLED=true`, `main` spawns a `tokio` task
-  that, on a `tokio::time::interval` aligned to `FILMFEST_CDC_TIME` (UTC),
+  that, on a `tokio::time::interval` aligned to UTC midnight +
+  `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY`,
   attempts a cdc run: `begin_cdc` → on `Err(current)` skip the fire (already
   Cdc/Paused) → on `Ok`, `run_cdc` (I3) → `end_cdc`. A missed fire is not
-  special-cased — the next fire's enumerator just widens the `(cursor, today]`
+  special-cased — the next fire's enumerator just widens the `(cursor, yesterday]`
   window (catch-up). Firing more often is safe (idempotent). The scheduler task
   is joined on shutdown (like the crawl/seed tasks, M2.I9).
-- *Web* — `POST /api/actions/force-cdc` (body `{ "limit": N?, "dry_run": bool? }`);
+- *Web* — `POST /api/actions/force-cdc` (body `{ "limit": N? }`);
   409 while Cdc/Paused. `GET /api/status` gains a `cdc` block
-  (`{ cursor, days_of_lag, last_run: { at, status, ids, upserts, deletions, failures } }`);
-  `days_of_lag = today - cursor` (a date diff; `null` cursor → `null`).
-  `GET /api/runs?kind=cdc` returns cdc run rows (the existing `runs` handler
-  already filters by `kind`).
+  (`{ processed_through, days_of_lag, last_run: { at, status, ids, upserts, deletions, failures } }`);
+  `days_of_lag = today - processed_through` (a date diff; `null` `processed_through` → `null`). In
+  steady state the cursor sits at `yesterday`, so **`days_of_lag = 1` is the
+  normal, healthy value** (the by-design 1-day lag); a value > 1 signals a
+  missed scheduler fire (catch-up in progress). `GET /api/runs?kind=cdc` returns
+  cdc run rows (the existing `runs` handler already filters by `kind`).
 
 **Acceptance criteria**
 
@@ -290,12 +316,13 @@ scheduler when `FILMFEST_CDC_ENABLED`).
   skipped (single-flight). *(M3.8)*
 - I4.2 `force-cdc` while Cdc → 409; while Paused → 409; while Steady → starts a
   run. *(M3.9)*
-- I4.3 `/api/status` reports the cdc `cursor`, `days_of_lag`, and the last cdc
-  run summary (at/status/ids/upserts/deletions). *(M3.9)*
+- I4.3 `/api/status` reports the cdc `processed_through`, `days_of_lag` (steady state = 1),
+  and the last cdc run summary (at/status/ids/upserts/deletions). *(M3.9)*
 - I4.4 `/api/runs?kind=cdc` returns the cdc run rows (and excludes crawl/seed
   rows). *(M3.9)*
 - I4.5 Config: all four `FILMFEST_CDC_*` keys parse with their defaults; a bad
-  value (e.g. `FILMFEST_CDC_TIME=25:00`) → a clear parse error. *(M3.1)*
+  value (e.g. `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY=25h0m`) → a clear parse
+  error. *(M3.1)*
 - I4.6 Full M3 pass: every M3 criterion in `07_plan.md` re-verified end-to-end
   (README lists the exact command per criterion). *(M3.11)*
 

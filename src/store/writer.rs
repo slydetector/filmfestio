@@ -3,8 +3,8 @@
 //! via `pool.begin()`). Results flow back over a oneshot; progress is
 //! broadcast for the UI.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::tmdb::MoviePayload;
@@ -158,10 +158,9 @@ pub fn spawn(
                     let mut batch = vec![(*payload, reply)];
                     while batch.len() < write_batch {
                         match tokio::time::timeout(idle, rx.recv()).await {
-                            Ok(Some(WriteJob::UpsertMovie {
-                                payload,
-                                reply,
-                            })) => batch.push((*payload, reply)),
+                            Ok(Some(WriteJob::UpsertMovie { payload, reply })) => {
+                                batch.push((*payload, reply))
+                            }
                             Ok(Some(other)) => {
                                 pending = Some(other);
                                 break;
@@ -177,9 +176,7 @@ pub fn spawn(
                 }
                 other => {
                     let progress = progress.clone();
-                    if let Err(e) =
-                        handle_job(&pool, &progress, max_seed_records, other).await
-                    {
+                    if let Err(e) = handle_job(&pool, &progress, max_seed_records, other).await {
                         tracing::error!(%e, "writer: job failed");
                     }
                 }

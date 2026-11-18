@@ -80,12 +80,17 @@ new *job source* (the changes stream) feeding the same fetch→write pipeline.
 
 ## 5. Cursor & windowing (the correctness core)
 
-- **State**: `app_state.cdc_cursor` = `YYYY-MM-DD` of the last day fully
+- **State**: `app_state.cdc_processed_through` = `YYYY-MM-DD` of the last day fully
   processed (inclusive). Set by the Phase 1 bootstrap (cursor = seed date —
   the full crawl is a superset of that day's changes).
-- **Windowing**: process each calendar day in `(cursor, today]` **one day
-  at a time**, oldest first (`start_date=end_date=D`). One 1-day window is
-  ~10k ids / ~100 pages — small, bounded, and far under any cap.
+- **Windowing**: process each calendar day in `(cursor, yesterday]` — the
+  **complete** days only, never the partial current day — **one day at a time**,
+  oldest first (`start_date=end_date=D`). One 1-day window is ~10k ids / ~100
+  pages — small, bounded, and far under any cap. "Yesterday" (the last complete
+  UTC day) is whole the instant UTC midnight passes, so the run only needs to
+  fire after 00:00 UTC (default `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY=30m` →
+  00:30 UTC); today's changes land the next day (a 1-day lag, by design). The
+  list endpoint's day is the UTC calendar day (verified live, §2).
 - **Idempotency / overlap**: upserts and deletions are idempotent, so
   reprocessing a day is harmless. The cursor advances only after every id
   of the day reaches a terminal state (upserted / deleted / dead-lettered).
@@ -149,25 +154,25 @@ Logged per run in `tmdb_runs` (count + sample ids). No export, no seed-diff.
   concurrently.
 - **Run audit**: the shared `tmdb_runs` table (`06_daemon_architecture.md`
   §9), `kind='cdc'`, `detail` JSON carries window/counts/deletions.
-- **`app_state`**: `cdc_cursor`, `cdc_last_run_at`, `cdc_last_run_status`
+- **`app_state`**: `cdc_processed_through`, `cdc_last_run_at`, `cdc_last_run_status`
   (`ok`/`failed`/`aborted`), `cdc_last_run_ids`, `cdc_last_run_deletions`.
 
 ## 10. Triggering & observability
 
-- **Automatic**: the daemon scheduler fires daily at `FILMFEST_CDC_TIME`
-  (default 08:30 UTC). The per-day loop (§5) *is* the catch-up — missed days
+- **Automatic**: the daemon scheduler fires daily at (next UTC midnight) +
+  `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` (default `30m` → 00:30 UTC). The
+  per-day loop (§5) *is* the catch-up — missed days
   widen the window at the next fire. No external cron; running more often is
   safe (idempotent).
-- **Manual**: `POST /api/actions/force-cdc` (`retry-failures`, `dry-run`).
-  Dry-run does full enumeration, returns per-day id counts + the 404
-  deletion list, writes nothing.
+- **Manual**: `POST /api/actions/force-cdc` (`retry-failures`). A manual run
+  does the same enumerate → re-fetch → write as the scheduler fire.
 - **Observability**: `GET /api/status` (cursor, days of lag, last-run
   summary, failure count) and `GET /api/runs?kind=cdc`. The dashboard and
   AIOStreams keep serving during a run (WAL readers).
 
 ## 11. Interaction with crawl / seed
 
-- Bootstrap sets `cdc_cursor` to its seed date → the first `cdc` starts
+- Bootstrap sets `cdc_processed_through` to its seed date → the first `cdc` starts
   cleanly with no overlap gap.
 - A forced `seed` (Phase 1) between CDC runs is safe and interchangeable:
   it's a superset re-crawl; CDC resumes from its cursor (idempotent).
@@ -205,7 +210,7 @@ Logged per run in `tmdb_runs` (count + sample ids). No export, no seed-diff.
 | Env | Default | Meaning |
 | --- | --- | --- |
 | `FILMFEST_CDC_ENABLED` | `false` | Start the scheduler on boot. |
-| `FILMFEST_CDC_TIME` | `08:30` | Daily UTC fire time. |
+| `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` | `30m` | Duration after UTC midnight to fire the run (human-friendly: `30m`, `2h30m`, …; must be `0 ≤ d < 24h`). `30m` → 00:30 UTC. |
 | `FILMFEST_CDC_RATE` | `15` | rps for the re-fetch bucket. |
 | `FILMFEST_CDC_WORKERS` | `8` | Concurrent fetch workers. |
 

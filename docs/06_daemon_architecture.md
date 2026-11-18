@@ -72,7 +72,7 @@ Rules that make this safe:
 ```
                  startup
                     │
-          no cdc_cursor in app_state? ──yes──▶ BOOTSTRAP ──(P1 done)──▶ STEADY
+          no cdc_processed_through in app_state? ──yes──▶ BOOTSTRAP ──(P1 done)──▶ STEADY
                     │no                                    │
                     ▼                                      ▼
                  STEADY ◀──────────────(cursor > 14 d stale at run time)────────── REPAIR
@@ -84,7 +84,7 @@ Rules that make this safe:
 ```
 
 - **BOOTSTRAP**: run the Phase 1 pipeline (seed → diff → full crawl) until
-  every seed id has a terminal state. Then set `last_cdc_cursor` = seed date
+  every seed id has a terminal state. Then set `cdc_processed_through` = seed date
   (P2 §4) and move to STEADY. If interrupted, restart re-enters BOOTSTRAP
   and resumes from the DB.
 - **STEADY**: scheduler fires the Phase 2 pipeline daily at
@@ -267,7 +267,7 @@ services:
   Browser-based Stremio needs the addon on HTTPS (reverse proxy / cloudflared)
   — the daemon doesn't do TLS itself; a terminating proxy is the unit of
   deployment.
-- `/healthz`: 200 with `{ "state": …, "cursor": …, "db": "ok" }` — the
+- `/healthz`: 200 with `{ "state": …, "processed_through": …, "db": "ok" }` — the
   container healthcheck and the ops smoke test.
 - The daemon is the *only* process that writes the DB; the container image
   can ship a read-only `filmfest-cli` (status/failures/dump) for operators
