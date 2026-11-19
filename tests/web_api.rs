@@ -45,7 +45,7 @@ async fn make_app(dir: &Path, seed_base: String) -> AppState {
         crawl_limit: None,
         cache_url: None,
     };
-    let daemon = Daemon::new(Arc::new(store), seed_base, tmdb, crawl);
+    let daemon = Daemon::new(Arc::new(store), seed_base, tmdb, crawl, Duration::ZERO);
     AppState::new(daemon, filmfest::log::init(), Arc::new(cfg))
 }
 

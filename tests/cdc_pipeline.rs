@@ -102,6 +102,7 @@ async fn daemon(stub: &Stub) -> (Arc<Daemon>, Arc<Store>, tempfile::TempDir) {
         "http://seed.example/".to_string(),
         Arc::new(client),
         crawl,
+        Duration::ZERO,
     );
     (d, store, dir)
 }

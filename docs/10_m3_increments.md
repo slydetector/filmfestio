@@ -327,10 +327,10 @@ completed (non-aborted) run. M3's correctness core.
 complete.
 
 **Files:** `src/state.rs` (`Mode::Cdc` + `begin_cdc`/`end_cdc` + `spawn_cdc` +
-the scheduler task), `src/config.rs` (a `CdcConfig` + the four env keys),
-`src/web/api.rs` (`force-cdc` + the cdc block in `/api/status`),
-`src/web/ui.rs` (the cdc block in the dashboard), `src/main.rs` (spawn the
-scheduler when `FILMFEST_CDC_ENABLED`).
+the scheduler task), `src/config.rs` (the
+`FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` env key), `src/web/api.rs`
+(`force-cdc` + the cdc block in `/api/status`), `src/web/ui.rs` (the cdc block in the
+dashboard), `src/main.rs` (spawn the always-on scheduler).
 
 **Design**
 
@@ -338,20 +338,19 @@ scheduler when `FILMFEST_CDC_ENABLED`).
   Steady→Cdc→Steady; single-flight (a second `force-cdc` while Cdc, or a
   scheduler fire while Cdc, → 409 / skipped). Paused blocks a new cdc.
   `begin_cdc` is the atomic Steady→Cdc (mirrors `begin_crawl`).
-- *Config* — `FILMFEST_CDC_ENABLED` (default `false`),
-  `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` (default `30m` — human-friendly
-  duration: `30m`, `2h30m`, …; `0 ≤ d < 24h`), `FILMFEST_CDC_RATE` (default
-  `15`), `FILMFEST_CDC_WORKERS`
-  (default `8`). A `CdcConfig` struct (mirrors `CrawlConfig`). Parsed + validated
-  in `Config::from_env`.
-- *Scheduler* — when `FILMFEST_CDC_ENABLED=true`, `main` spawns a `tokio` task
-  that, on a `tokio::time::interval` aligned to UTC midnight +
-  `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY`,
-  attempts a cdc run: `begin_cdc` → on `Err(current)` skip the fire (already
-  Cdc/Paused) → on `Ok`, `run_cdc` (I3) → `end_cdc`. A missed fire is not
-  special-cased — the next fire's enumerator just widens the `(cursor, yesterday]`
-  window (catch-up). Firing more often is safe (idempotent). The scheduler task
-  is joined on shutdown (like the crawl/seed tasks, M2.I9).
+- *Config* — `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` (default `30m` — human-friendly
+  duration: `30m`, `2h30m`, …; `0 ≤ d < 24h`), parsed + validated in
+  `Config::from_env`. The re-fetch reuses the crawl's TMDB client + workers
+  (single-flight, so they share `FILMFEST_TMDB_RPS_LIMIT` / `FILMFEST_TMDB_WORKERS`)
+  — no separate CDC rate/workers.
+- *Scheduler* — `main` always spawns a `tokio` task (a sleep loop to the next
+  UTC-midnight + `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` fire) that attempts a cdc run:
+  `begin_cdc` → on `Err(current)` skip the fire (already Cdc/Paused) → on `Ok`,
+  `run_cdc` (I3) → `end_cdc`. A pre-crawl fire is a `NoCursor` no-op. A missed
+  fire is not special-cased — the next fire's enumerator just widens the
+  `(cursor, yesterday]` window (catch-up). Firing more often is safe (idempotent).
+  The scheduler task is aborted on shutdown (it's a long-lived sleep loop, not
+  a short run to join).
 - *Web* — `POST /api/actions/force-cdc` (body `{ "limit": N? }`);
   409 while Cdc/Paused. `GET /api/status` gains a `cdc` block
   (`{ processed_through, days_of_lag, last_run: { at, status, ids, upserts, deletions, failures } }`);
@@ -363,7 +362,7 @@ scheduler when `FILMFEST_CDC_ENABLED`).
 
 **Acceptance criteria**
 
-- I4.1 `FILMFEST_CDC_ENABLED=true` + a near fire time → a fire starts a
+- I4.1 A near fire time → a fire starts a
   `Mode::Cdc` run, completes, returns to Steady; a second concurrent fire is
   skipped (single-flight). *(M3.8)*
 - I4.2 `force-cdc` while Cdc → 409; while Paused → 409; while Steady → starts a

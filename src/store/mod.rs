@@ -283,6 +283,7 @@ mod tests {
             write_batch: 1,
             write_batch_idle_ms: 0,
             tmdb_cache_url: None,
+            cdc_delay: std::time::Duration::ZERO,
         }
     }
 

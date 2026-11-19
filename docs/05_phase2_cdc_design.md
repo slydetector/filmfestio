@@ -135,9 +135,10 @@ Logged per run in `tmdb_runs` (count + sample ids). No export, no seed-diff.
 
 ## 8. Rate, concurrency, failures
 
-- Shared Phase 1 token bucket. CDC default **15 rps** (`FILMFEST_CDC_RATE`);
-  ~10k requests finish in ~11 min (≈3 min at 45 rps).
-- Workers default **8** (`FILMFEST_CDC_WORKERS`).
+- Shares the crawl's TMDB client + token bucket (the crawl and CDC are
+  single-flight, so they never contend) — paces at `FILMFEST_TMDB_RPS_LIMIT`
+  (38 rps default) and `FILMFEST_TMDB_WORKERS` (24 default). ~10k requests
+  finish in ~4 min at 38 rps.
 - Retry policy identical to Phase 1: exponential backoff + jitter,
   `--retries` default 5, dead-letter to `tmdb_fetch_failures` (retried by
   the next run's window, or `--retry-failures`), **401/403 aborts the run**,
@@ -209,10 +210,11 @@ Logged per run in `tmdb_runs` (count + sample ids). No export, no seed-diff.
 
 | Env | Default | Meaning |
 | --- | --- | --- |
-| `FILMFEST_CDC_ENABLED` | `false` | Start the scheduler on boot. |
 | `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` | `30m` | Duration after UTC midnight to fire the run (human-friendly: `30m`, `2h30m`, …; must be `0 ≤ d < 24h`). `30m` → 00:30 UTC. |
-| `FILMFEST_CDC_RATE` | `15` | rps for the re-fetch bucket. |
-| `FILMFEST_CDC_WORKERS` | `8` | Concurrent fetch workers. |
+
+The scheduler is always on. Rate + concurrency are inherited from the crawl
+(`FILMFEST_TMDB_RPS_LIMIT` / `FILMFEST_TMDB_WORKERS`). Before a crawl sets the
+cursor a fire is a `NoCursor` no-op; after, it keeps the catalog current.
 
 ## 15. Open decisions (deferred)
 

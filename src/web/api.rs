@@ -4,8 +4,10 @@ use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json as JsonResponse, Response};
+use jiff::SpanRelativeTo;
 use jiff::Timestamp;
 use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -56,7 +58,7 @@ pub(crate) async fn status(State(s): State<AppState>) -> JsonResponse<Value> {
 
     let (daemon_started_at, seed) = seed_block(&pool).await;
     let corpus = corpus_block(&s).await;
-    let runs = last_runs(&pool, 10).await;
+    let runs = last_runs(&pool, 10, None).await;
     let progress = if s.daemon.mode() == crate::state::Mode::Seeding {
         s.progress.lock().unwrap().clone()
     } else {
@@ -72,12 +74,18 @@ pub(crate) async fn status(State(s): State<AppState>) -> JsonResponse<Value> {
         "last_runs": runs,
         "progress": progress.map(|p| json!({ "phase": p.phase, "done": p.done, "total": p.total })),
         "crawl": crawl_block(&s).await,
+        "cdc": cdc_block(&s).await,
     }))
 }
 
 /// The live crawl progress block for `/api/status` (null when not crawling):
 /// `done/total`, rate, eta, and the ok/not_found/failed tallies.
 async fn crawl_block(s: &AppState) -> Value {
+    // The live-progress slot is shared with the CDC; only render it here while a
+    // *crawl* owns it (else a CDC run's numbers would leak into the crawl panel).
+    if s.daemon.mode() != crate::state::Mode::Crawl {
+        return Value::Null;
+    }
     let Some(p) = s.daemon.crawl_progress() else {
         return Value::Null;
     };
@@ -95,6 +103,113 @@ async fn crawl_block(s: &AppState) -> Value {
         "failures": p.failed(), "not_found": p.not_found(), "ok": p.ok(),
         "rate_limited": p.rate_limited(),
     })
+}
+
+/// The live CDC block for `/api/status`: the processed-through cursor,
+/// `days_of_lag` (`today − processed_through`; steady state = the by-design
+/// 1-day lag, `>1` signals a missed fire), and the last cdc run summary.
+async fn cdc_block(s: &AppState) -> Value {
+    let pool = s.daemon.store().pool();
+
+    let processed_through: Option<String> =
+        sqlx::query_scalar("SELECT cdc_processed_through FROM app_state WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .ok()
+            .flatten();
+
+    // `today − processed_through` (a UTC date diff, whole days). `null` cursor
+    // → `null`. Steady state = 1 (the by-design lag); `>1` = a missed fire.
+    let days_of_lag: Option<i64> = processed_through.as_deref().and_then(|pt| {
+        let today = Timestamp::now().to_zoned_datetime(TimeZone::UTC).date();
+        let pt_date = Date::from_str(pt).ok()?;
+        let secs = (today - pt_date)
+            .to_duration(SpanRelativeTo::days_are_24_hours())
+            .ok()?
+            .as_secs_f64();
+        Some((secs / 86400.0).round() as i64)
+    });
+
+    let last_run = match CdcRunRow::find(&pool).await {
+        Ok(Some(r)) => {
+            let detail = r
+                .detail
+                .as_deref()
+                .and_then(|d| serde_json::from_str::<Value>(d).ok());
+            let status = detail
+                .as_ref()
+                .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(str::to_string));
+            let window_empty = detail
+                .as_ref()
+                .and_then(|v| v.get("window_empty").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
+            json!({
+                "at": r.finished_at,
+                "status": status,
+                "window_empty": window_empty,
+                "ids": r.ids,
+                "upserts": r.upserts,
+                "deletions": r.deletions,
+                "failures": r.failures,
+            })
+        }
+        Ok(None) => Value::Null,
+        Err(e) => {
+            tracing::error!(%e, "status: cdc last-run read failed");
+            Value::Null
+        }
+    };
+
+    // Live progress while a CDC run is in flight (the shared slot is owned by
+    // the CDC when `mode == Cdc`). `null` otherwise.
+    let progress = (s.daemon.mode() == crate::state::Mode::Cdc)
+        .then(|| s.daemon.crawl_progress())
+        .flatten()
+        .map(|p| {
+            let done = p.done();
+            let total = p.total();
+            let elapsed =
+                ((Timestamp::now() - p.started_at()).as_millis() as f64 / 1000.0).max(1e-9);
+            let rate = done as f64 / elapsed;
+            let eta = if rate > 0.0 {
+                (total - done) as f64 / rate
+            } else {
+                0.0
+            };
+            json!({
+                "done": done, "total": total, "rate": rate, "eta": eta,
+                "ok": p.ok(), "not_found": p.not_found(),
+                "failures": p.failed(), "rate_limited": p.rate_limited(),
+            })
+        });
+
+    json!({
+        "processed_through": processed_through,
+        "days_of_lag": days_of_lag,
+        "last_run": last_run,
+        "progress": progress,
+    })
+}
+
+#[derive(sqlx::FromRow)]
+struct CdcRunRow {
+    finished_at: Option<String>,
+    ids: Option<i64>,
+    upserts: Option<i64>,
+    deletions: Option<i64>,
+    failures: Option<i64>,
+    detail: Option<String>,
+}
+
+impl CdcRunRow {
+    async fn find(pool: &SqlitePool) -> Result<Option<Self>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT finished_at, ids, upserts, deletions, failures, detail \
+             FROM tmdb_runs WHERE kind = 'cdc' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(pool)
+        .await
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -204,17 +319,22 @@ struct RunRow {
     detail: Option<String>,
 }
 
-/// Last runs as JSON objects (newest first).
-async fn last_runs(pool: &SqlitePool, limit: i64) -> Vec<Value> {
-    let rows = match sqlx::query_as::<_, RunRow>(
+/// Last runs as JSON objects (newest first). `kind` filters by run kind
+/// (`'cdc'`, `'crawl'`, `'seed'`); `None` = all kinds.
+async fn last_runs(pool: &SqlitePool, limit: i64, kind: Option<&str>) -> Vec<Value> {
+    let mut q = String::from(
         "SELECT id, kind, started_at, finished_at, pages, ids, upserts, deletions, \
-         deleted_ids, not_found, failures, duration_ms, detail \
-         FROM tmdb_runs ORDER BY id DESC LIMIT ?",
-    )
-    .bind(limit)
-    .fetch_all(pool)
-    .await
-    {
+         deleted_ids, not_found, failures, duration_ms, detail FROM tmdb_runs",
+    );
+    if kind.is_some() {
+        q.push_str(" WHERE kind = ?");
+    }
+    q.push_str(" ORDER BY id DESC LIMIT ?");
+    let mut query = sqlx::query_as::<_, RunRow>(sqlx::AssertSqlSafe(q.as_str()));
+    if let Some(k) = kind {
+        query = query.bind(k);
+    }
+    let rows = match query.bind(limit).fetch_all(pool).await {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(%e, "status: runs read failed");
@@ -247,18 +367,23 @@ async fn last_runs(pool: &SqlitePool, limit: i64) -> Vec<Value> {
         .collect()
 }
 
-/// `GET /api/runs?limit=` (default 10, max 100).
+/// `GET /api/runs?limit=&kind=` (default limit 10, max 100; `kind` filters by
+/// run kind).
 pub(crate) async fn runs(
     State(s): State<AppState>,
     Query(params): Query<RunsQuery>,
 ) -> JsonResponse<Value> {
     let limit = params.limit.unwrap_or(10).clamp(1, 100);
-    JsonResponse(json!({ "runs": last_runs(&s.daemon.store().pool(), limit).await }))
+    JsonResponse(json!({
+        "runs": last_runs(&s.daemon.store().pool(), limit, params.kind.as_deref()).await
+    }))
 }
 
 #[derive(Deserialize)]
 pub(crate) struct RunsQuery {
     limit: Option<i64>,
+    /// Optional run-kind filter (`'cdc'`, `'crawl'`, `'seed'`).
+    kind: Option<String>,
 }
 
 /// `GET /api/log?lines=` (default 200, max = ring size).
@@ -349,6 +474,36 @@ pub(crate) async fn start_crawl(
 
 #[derive(Deserialize)]
 pub(crate) struct StartCrawlBody {
+    limit: Option<u64>,
+}
+
+/// `POST /api/actions/force-cdc` — body `{ "limit": N? }`. Runs a CDC pass now
+/// (enumerate → re-fetch → upsert/delete → advance the cursor). 202 + accepted;
+/// 409 while Cdc (single-flight) or Paused. `limit` caps the enumerated ids.
+pub(crate) async fn force_cdc(
+    State(s): State<AppState>,
+    Json(body): Json<ForceCdcBody>,
+) -> Result<Response, ApiError> {
+    s.daemon.begin_cdc().await.map_err(|mode| {
+        json_err(
+            StatusCode::CONFLICT,
+            json!({
+                "error": format!("cannot run cdc while {}", mode.as_str()),
+                "state": mode.as_str(),
+            }),
+        )
+    })?;
+
+    let limit = body.limit;
+    s.daemon.clone().spawn_cdc(limit, "force-cdc");
+
+    let mut r = JsonResponse(json!({ "state": "cdc", "limit": limit })).into_response();
+    *r.status_mut() = StatusCode::ACCEPTED;
+    Ok(r)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ForceCdcBody {
     limit: Option<u64>,
 }
 

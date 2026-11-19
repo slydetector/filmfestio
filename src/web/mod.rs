@@ -64,6 +64,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/log", get(api::log_tail))
         .route("/api/actions/force-seed", post(api::force_seed))
         .route("/api/actions/start-crawl", post(api::start_crawl))
+        .route("/api/actions/force-cdc", post(api::force_cdc))
         .route("/api/actions/pause", post(api::pause))
         .route("/api/actions/resume", post(api::resume))
         .with_state(state)

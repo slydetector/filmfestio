@@ -38,6 +38,8 @@ pub enum Mode {
     Seeding,
     /// A TMDB crawl is in progress (single-flight). Seed + crawl.
     Crawl,
+    /// A CDC increment run is in progress (single-flight).
+    Cdc,
     /// Operator-paused: no new seed/crawl runs are accepted.
     Paused,
 }
@@ -48,6 +50,7 @@ impl Mode {
             Mode::Steady => "steady",
             Mode::Seeding => "seeding",
             Mode::Crawl => "crawl",
+            Mode::Cdc => "cdc",
             Mode::Paused => "paused",
         }
     }
@@ -134,6 +137,9 @@ pub struct Daemon {
     tmdb: Arc<TmdbClient>,
     /// Crawl run parameters.
     crawl: CrawlConfig,
+    /// The daily CDC fire time: UTC midnight + this delay. The re-fetch reuses
+    /// `self.tmdb` + `crawl` (single-flight, so they share the rate limiter).
+    cdc_delay: Duration,
     /// The in-flight crawl's progress, or `None` when not crawling. Read by the
     /// UI poll (`/api/status`).
     current_progress: Arc<RwLock<Option<Arc<CrawlProgress>>>>,
@@ -153,6 +159,7 @@ impl Daemon {
         seed_base: String,
         tmdb: Arc<TmdbClient>,
         crawl: CrawlConfig,
+        cdc_delay: Duration,
     ) -> Arc<Self> {
         let (events, _) = tokio::sync::broadcast::channel(16);
         Arc::new(Self {
@@ -162,6 +169,7 @@ impl Daemon {
             seed_base,
             tmdb,
             crawl,
+            cdc_delay,
             current_progress: Arc::new(RwLock::new(None)),
             cancel: CancellationToken::new(),
             crawl_task: Arc::new(Mutex::new(None)),
@@ -217,6 +225,82 @@ impl Daemon {
         self.current_progress.read().unwrap().clone()
     }
 
+    /// Launch a CDC run as a tracked background task (the caller must have
+    /// called `begin_cdc` first). Runs `run_cdc`, then `end_cdc` (returns to
+    /// Steady). Fire-and-forget.
+    pub fn spawn_cdc(self: Arc<Self>, limit: Option<u64>, label: &'static str) {
+        let label = label.to_string();
+        let daemon = self.clone();
+        let child = tokio::spawn(async move {
+            let res = daemon.run_cdc(limit).await;
+            match &res {
+                Ok(r) => tracing::info!(
+                    ids = r.ids,
+                    upserts = r.upserts,
+                    deletions = r.deletions,
+                    failures = r.failures,
+                    "{label} complete"
+                ),
+                Err(e) => tracing::error!(%e, "{label} failed"),
+            }
+            daemon.end_cdc().await;
+            *daemon.crawl_task.lock().unwrap() = None; // clear on completion
+        });
+        *self.crawl_task.lock().unwrap() = Some(child);
+    }
+
+    /// Spawn the daily CDC scheduler (always on). Each fire lands at UTC
+    /// midnight + `cdc_delay` and attempts `begin_cdc` → `run_cdc` → `end_cdc`
+    /// (a fire that can't acquire `Steady` is skipped; a pre-crawl fire is a
+    /// `NoCursor` no-op). A missed fire is not special-cased — the next fire's
+    /// enumerator just widens the `(cursor, yesterday]` catch-up window.
+    /// Returns the handle so shutdown can abort it (it's a long-lived sleep
+    /// loop, not a short run to join).
+    pub fn spawn_scheduler(self: Arc<Self>) -> JoinHandle<()> {
+        let delay = self.cdc_delay;
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let now = Timestamp::now();
+                let tz = TimeZone::UTC;
+                let today = now.to_zoned_datetime(tz.clone()).date();
+                let fire_today = (today.to_zoned_datetime(tz.clone()).unwrap() + delay).timestamp();
+                let fire_tomorrow = ((today + Span::new().days(1)).to_zoned_datetime(tz).unwrap()
+                    + delay)
+                    .timestamp();
+                // Today's fire if it's still ahead, else tomorrow's.
+                let next_fire = if fire_today > now {
+                    fire_today
+                } else {
+                    fire_tomorrow
+                };
+                let sleep_for = (next_fire - now).as_secs_f64();
+                tracing::info!(
+                    next_fire = %next_fire.to_string(),
+                    in = crate::util::humanize_secs(sleep_for),
+                    "cdc scheduler armed"
+                );
+                tokio::time::sleep(Duration::from_secs_f64(sleep_for)).await;
+
+                if daemon.begin_cdc().await.is_ok() {
+                    match daemon.run_cdc(None).await {
+                        Ok(r) => tracing::info!(
+                            ids = r.ids,
+                            upserts = r.upserts,
+                            deletions = r.deletions,
+                            failures = r.failures,
+                            "scheduled cdc complete"
+                        ),
+                        Err(e) => tracing::error!(%e, "scheduled cdc failed"),
+                    }
+                    daemon.end_cdc().await;
+                } else {
+                    tracing::info!("scheduled cdc skipped (not in steady mode)");
+                }
+            }
+        })
+    }
+
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ModeEvent> {
         self.events.subscribe()
     }
@@ -266,6 +350,32 @@ impl Daemon {
 
     /// Crawl→Steady (run finished, success or failure).
     pub async fn end_crawl(&self) {
+        *self.current_progress.write().unwrap() = None;
+        self.persist(Mode::Steady).await;
+    }
+
+    /// Atomic Steady→Cdc. `Err(current)` if not allowed (single-flight: a
+    /// second `force-cdc` while Cdc, a scheduler fire while Cdc, or operator
+    /// `Paused`).
+    pub async fn begin_cdc(&self) -> Result<(), Mode> {
+        let allowed = {
+            let mut m = self.mode.lock().unwrap();
+            if *m == Mode::Steady {
+                *m = Mode::Cdc;
+                true
+            } else {
+                false
+            }
+        };
+        if !allowed {
+            return Err(self.mode());
+        }
+        self.persist(Mode::Cdc).await;
+        Ok(())
+    }
+
+    /// Cdc→Steady (run finished, success or failure).
+    pub async fn end_cdc(&self) {
         *self.current_progress.write().unwrap() = None;
         self.persist(Mode::Steady).await;
     }
@@ -485,10 +595,18 @@ impl Daemon {
     /// cursor (the next run re-does the window — idempotent upserts + deletes).
     async fn record_cdc(&self, started: Timestamp, report: &cdc::CdcReport, failed: bool) {
         let status = if failed { "failed" } else { "ok" };
+        // `window_empty`: the `[cursor+1, yesterday]` window spans no complete UTC
+        // day (start > end) — a 0-id run that's a no-op by design (e.g. the day
+        // of a fresh crawl), not a failure. Dates are `YYYY-MM-DD`, so the
+        // lexicographic compare is correct. `finish_cdc_failed` leaves the window
+        // empty-string, so this stays `false` on early-failure paths.
+        let window_empty =
+            !report.window_start_utc.is_empty() && report.window_start_utc > report.window_end_utc;
         let detail = serde_json::json!({
             "status": status,
             "window_start": report.window_start_utc,
             "window_end": report.window_end_utc,
+            "window_empty": window_empty,
             "workers": self.crawl.workers,
             "cache_on": self.crawl.cache_url.is_some(),
             "aborted": report.aborted,

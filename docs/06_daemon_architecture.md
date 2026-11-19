@@ -231,11 +231,9 @@ the service, not each client.
 | `TMDB_API_KEY` | — (required) | v3 API key (Bearer) |
 | `FILMFEST_DATA_DIR` | `filmfest-data/` | DB + lock + export cache |
 | `FILMFEST_PORT` / `FILMFEST_HOST` | `7000` / `0.0.0.0` | single listener |
-| `FILMFEST_RATE` | `45` | bootstrap rps (bucket) |
-| `FILMFEST_CDC_RATE` | `10` | CDC rps |
-| `FILMFEST_WORKERS` | `24` | fetch workers (CDC uses ≤8 automatically) |
-| `FILMFEST_CDC_TIME` | `08:30` | daily fire time (UTC) |
-| `FILMFEST_SHORT_MIN` | `40` | feature/short runtime threshold |
+| `FILMFEST_TMDB_RPS_LIMIT` | `38` | bootstrap rps (bucket) |
+| `FILMFEST_TMDB_WORKERS` | `24` | fetch workers (shared by the CDC) |
+| `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` | `30m` | post-midnight UTC delay for the always-on daily CDC fire |
 | `FILMFEST_API_TOKEN` | — (optional) | gates `POST /api/actions` |
 | `FILMFEST_FESTIVALS` | built-in | name-variant table path/inline for the `festivals` catalog |
 | `RUST_LOG` | `debug` | the **only** logging variable — tracing level (set `info` to quiet it). There is no `FILMFEST_LOG_LEVEL`; logging config lives entirely in `RUST_LOG` |
@@ -352,7 +350,7 @@ names/status are re-verified on crates.io if anything looks off.
 | P1/P2 doc | In the daemon |
 | --- | --- |
 | `filmfest-crawl seed/crawl/status` CLI | subsystems + `POST /api/actions/*` (+ optional read-only `filmfest-cli`) |
-| external cron for CDC | built-in scheduler, `FILMFEST_CDC_TIME` |
+| external cron for CDC | built-in scheduler, `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` |
 | `cdc_log` table | `tmdb_runs` table (kind = bootstrap/cdc/repair/seed) |
 | flock between our own commands | flock held by the daemon for its life (external-tool protection) |
 | 401 "abort the run" | abort + mode stays, scheduler retries next fire, UI shows the failure |

@@ -77,12 +77,17 @@ async fn main() {
         seed::SEED_BASE_URL.to_string(),
         tmdb,
         crawl,
+        cfg.cdc_delay,
     );
     let state = web::AppState::new(daemon.clone(), ring, Arc::new(cfg));
     let daemon = state.daemon.clone();
     // Track the startup task (runs the auto-seed, then spawns the auto-crawl) so
     // shutdown can join it before closing the store — a SIGINT during the seed
     // must not close the store out from under a still-streaming seed.
+    // The daily CDC scheduler (always on): a long-lived sleep loop, so it's
+    // aborted (not joined) on shutdown. Spawned before `startup()` (which moves
+    // the last `daemon` Arc into the startup task).
+    let cdc_scheduler = Some(daemon.clone().spawn_scheduler());
     let startup = tokio::spawn(daemon.startup());
 
     let serve = web::run(state.clone());
@@ -98,6 +103,9 @@ async fn main() {
             // post-run work (record the run row, persist the mode) finishes while
             // the pool is still open; only then close the store within the budget.
             state.daemon.cancel_crawl();
+            if let Some(h) = cdc_scheduler {
+                h.abort();
+            }
             let _ = startup.await;
             if let Some(h) = state.daemon.take_crawl_task() {
                 let _ = h.await;

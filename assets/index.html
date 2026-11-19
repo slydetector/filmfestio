@@ -24,6 +24,7 @@
   .badge.steady { background: var(--ok); color: #04120a; }
   .badge.seeding { background: var(--warn); color: #1a1204; animation: pulse 1.2s infinite; }
   .badge.crawl { background: var(--accent); color: #fff; animation: pulse 1.2s infinite; }
+  .badge.cdc { background: #a371f7; color: #fff; animation: pulse 1.2s infinite; }
   .badge.paused { background: var(--off); color: #0f1115; }
   @keyframes pulse { 50% { opacity: 0.55; } }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
@@ -69,6 +70,8 @@
     <input type="date" id="seedDate" title="Optional: specific seed date (YYYY-MM-DD)">
     <button id="crawl">Start crawl</button>
     <input type="number" id="crawlLimit" min="1" title="Optional: max items to crawl (empty = all)">
+    <button id="cdc">Run CDC now</button>
+    <input type="number" id="cdcLimit" min="1" title="Optional: max ids to process (empty = all)">
     <button id="pause">Pause</button>
     <button id="resume">Resume</button>
     <span id="msg"></span>
@@ -83,6 +86,10 @@
   <div class="panel">
     <h2>Crawl</h2>
     <div id="crawl-block"></div>
+  </div>
+  <div class="panel">
+    <h2>CDC</h2>
+    <div id="cdc-block"></div>
   </div>
   <div class="panel">
     <h2>Corpus</h2>
@@ -191,10 +198,39 @@ async function pollStatus() {
       ["db size", bytes(c.db_size_bytes)],
     ]);
 
+    const cd = s.cdc;
+    let cdcHtml = cd
+      ? kv([
+          ["processed through", cd.processed_through],
+          ["days of lag", cd.days_of_lag],
+        ])
+      : kv([["status", "no cursor (run a crawl first)"]]);
+    if (cd && cd.progress) {
+      const pr = cd.progress;
+      cdcHtml = kv([
+        ["progress", `${pr.done}/${pr.total}`],
+        ["rate", pr.rate.toFixed(1) + "/s"],
+        ["eta", humanize(pr.eta)],
+        ["ok", pr.ok], ["not found", pr.not_found],
+        ["failed", pr.failures], ["429 retries", pr.rate_limited],
+      ]) + cdcHtml;
+    }
+    if (cd && cd.last_run) {
+      const lr = cd.last_run;
+      cdcHtml += kv([
+        ["last run", lr.at],
+        ["last status", lr.window_empty ? "window empty (no-op)" : (lr.status || "—")],
+        ["last ids", lr.ids], ["last upserts", lr.upserts],
+        ["last deletions", lr.deletions], ["last failures", lr.failures],
+      ]);
+    }
+    $("cdc-block").innerHTML = cdcHtml;
+
     $("runs").innerHTML = (s.last_runs || []).map((r) => {
       const d = r.detail || {};
       const detail = d.status === "failed" ? "failed"
-        : (d.malformed ? `malformed ${d.malformed}` : d.status || "");
+        : (d.malformed ? `malformed ${d.malformed}`
+           : (d.window_empty ? "window empty (no-op)" : d.status || ""));
       return `<tr>
         <td>${r.id}</td><td>${esc(r.kind)}</td><td>${esc(r.started_at)}</td>
         <td>${r.duration_ms != null ? (r.duration_ms / 1000).toFixed(1) + "s" : "—"}</td>
@@ -221,6 +257,10 @@ $("seed").onclick = () => action("force-seed", { date: $("seedDate").value || nu
 $("crawl").onclick = () => {
   const lim = $("crawlLimit").value;
   action("start-crawl", lim ? { limit: Number(lim) } : {});
+};
+$("cdc").onclick = () => {
+  const lim = $("cdcLimit").value;
+  action("force-cdc", lim ? { limit: Number(lim) } : {});
 };
 $("pause").onclick = () => action("pause");
 $("resume").onclick = () => action("resume");

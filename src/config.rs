@@ -15,10 +15,21 @@
 //! | `FILMFEST_WRITE_BATCH`       | `100`         | Writer: max movies per SQLite transaction (deliberate buffer, committed together) |
 //! | `FILMFEST_WRITE_BATCH_IDLE_MS` | `5`         | Writer: flush a partial batch after this much idle time (so slow tails don't stall) |
 //! | `FILMFEST_TMDB_CACHE_URL`  | (unset = off) | TMDB response cache (Valkey) URL — its **presence** turns the cache on |
+//! | `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` | `30m` | Fire time: UTC midnight + this delay (`30m`, `2h30m`, …; `0 ≤ d < 24h`) |
+//!
+//! The daily CDC scheduler always runs. Before a crawl sets the cursor it's a
+//! graceful no-op (`NoCursor`); after, it keeps the catalog current.
+//!
+//! The CDC re-fetches on the crawl's client + workers (single-flight with the
+//! crawl, so they share `FILMFEST_TMDB_RPS_LIMIT` and `FILMFEST_TMDB_WORKERS`).
 //!
 //! Logging: `RUST_LOG` only (default `filmfest=debug`) — no project-specific variable.
 
 use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::Duration;
+
+use jiff::{Span, SpanRelativeTo};
 
 #[derive(Debug)]
 pub struct Config {
@@ -53,6 +64,10 @@ pub struct Config {
     /// Valkey URL for the TMDB response cache. **Presence** turns the cache on
     /// (`readwrite` for the crawl, `refresh` for CDC); `None` = off (plain API).
     pub tmdb_cache_url: Option<String>,
+
+    // CDC (M3.I4): the daily changes-increment scheduler (always on).
+    /// The CDC fire time: UTC midnight + this delay (e.g. `30m`).
+    pub cdc_delay: Duration,
 }
 
 type Lookup = dyn Fn(&str) -> Option<String>;
@@ -81,6 +96,7 @@ impl Config {
         let write_batch = parse_usize(look, "FILMFEST_WRITE_BATCH", 100)?;
         let write_batch_idle_ms = parse_u64(look, "FILMFEST_WRITE_BATCH_IDLE_MS", 5)?;
         let tmdb_cache_url = parse_opt_string(look, "FILMFEST_TMDB_CACHE_URL");
+        let cdc_delay = parse_duration(look, "FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY", 30 * 60)?;
 
         Ok(Self {
             tmdb_api_key,
@@ -96,6 +112,7 @@ impl Config {
             write_batch,
             write_batch_idle_ms,
             tmdb_cache_url,
+            cdc_delay,
         })
     }
 }
@@ -120,6 +137,7 @@ impl Default for Config {
             write_batch: 1,
             write_batch_idle_ms: 0,
             tmdb_cache_url: None,
+            cdc_delay: Duration::from_secs(30 * 60),
         }
     }
 }
@@ -201,6 +219,31 @@ fn parse_u64(look: &Lookup, key: &str, default: u64) -> Result<u64, String> {
     v.trim()
         .parse::<u64>()
         .map_err(|_| format!("{key} must be a positive integer, got `{v}`"))
+}
+
+/// A human-friendly duration (`30m`, `2h30m`, `90s`, …) in `0 ≤ d < 24h`.
+fn parse_duration(look: &Lookup, key: &str, default_secs: u64) -> Result<Duration, String> {
+    let default = Duration::from_secs(default_secs);
+    let Some(v) = look(key) else {
+        return Ok(default);
+    };
+    let s = v.trim().to_string();
+    if s.is_empty() {
+        return Ok(default);
+    }
+    let span = Span::from_str(&s)
+        .map_err(|_| format!("{key} must be a duration like `30m` or `2h30m`, got `{s}`"))?;
+    let secs = span
+        .to_duration(SpanRelativeTo::days_are_24_hours())
+        .map_err(|e| format!("{key}: invalid duration `{s}`: {e}"))?
+        .as_secs_f64();
+    if secs < 0.0 {
+        return Err(format!("{key} must be non-negative, got `{s}`"));
+    }
+    if secs >= 24.0 * 3600.0 {
+        return Err(format!("{key} must be < 24h, got `{s}`"));
+    }
+    Ok(Duration::from_secs(secs as u64))
 }
 
 #[cfg(test)]
@@ -309,5 +352,44 @@ mod tests {
     fn bad_crawl_rps_fails() {
         let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_TMDB_RPS_LIMIT", "many")]).unwrap_err();
         assert!(e.contains("FILMFEST_TMDB_RPS_LIMIT"), "{e}");
+    }
+
+    #[test]
+    fn cdc_defaults() {
+        let c = cfg(&[("TMDB_API_KEY", "k")]).unwrap();
+        assert_eq!(c.cdc_delay, std::time::Duration::from_secs(30 * 60));
+    }
+
+    #[test]
+    fn cdc_overrides() {
+        let c = cfg(&[
+            ("TMDB_API_KEY", "k"),
+            ("FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY", "2h30m"),
+        ])
+        .unwrap();
+        assert_eq!(
+            c.cdc_delay,
+            std::time::Duration::from_secs((2 * 60 + 30) * 60)
+        );
+    }
+
+    #[test]
+    fn bad_cdc_delay_24h_fails() {
+        let e = cfg(&[
+            ("TMDB_API_KEY", "k"),
+            ("FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY", "25h0m"),
+        ])
+        .unwrap_err();
+        assert!(e.contains("FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY"), "{e}");
+    }
+
+    #[test]
+    fn bad_cdc_delay_format_fails() {
+        let e = cfg(&[
+            ("TMDB_API_KEY", "k"),
+            ("FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY", "soon"),
+        ])
+        .unwrap_err();
+        assert!(e.contains("FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY"), "{e}");
     }
 }
