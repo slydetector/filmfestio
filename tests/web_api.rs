@@ -391,10 +391,6 @@ async fn start_crawl_bootstraps_cdc_cursor_without_rewind() {
     .await;
     let app = make_app(dir.path(), format!("http://{}", stub.addr)).await;
     let pool = app.daemon.store().pool();
-    let now = jiff::Timestamp::now()
-        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
-        .date();
-
     // First crawl (fresh db, cursor NULL) → bootstraps the cursor to yesterday.
     seed_rows(app.daemon.store(), d(2026, 11, 15), &[CRAWL_MOVIE_ID]).await;
     assert_eq!(
@@ -402,8 +398,25 @@ async fn start_crawl_bootstraps_cdc_cursor_without_rewind() {
         StatusCode::ACCEPTED
     );
     wait_crawl_run(&app).await;
+    // end_crawl (mode→Steady) runs *after* record_crawl commits the run row, so
+    // settle before the follow-up start-crawl (a Crawl-mode daemon returns 409).
+    settle(&app).await;
 
-    let yesterday = (now - jiff::Span::new().days(1)).to_string();
+    // Derive "yesterday" from the crawl's own clock (the run row's
+    // finished_at), not the test's wall clock, so a midnight boundary between
+    // the two can't make the expected and actual dates disagree.
+    let finished_at: String = sqlx::query_scalar(
+        "SELECT finished_at FROM tmdb_runs WHERE kind = 'crawl' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let crawl_day = finished_at
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .date();
+    let yesterday = (crawl_day - jiff::Span::new().days(1)).to_string();
     let cur: Option<String> =
         sqlx::query_scalar("SELECT cdc_processed_through FROM app_state WHERE id = 1")
             .fetch_one(&pool)
@@ -416,7 +429,7 @@ async fn start_crawl_bootstraps_cdc_cursor_without_rewind() {
     );
 
     // Simulate CDC having advanced the cursor past yesterday; a re-crawl must not rewind it.
-    let advanced = (now + jiff::Span::new().days(5)).to_string();
+    let advanced = (crawl_day + jiff::Span::new().days(5)).to_string();
     sqlx::query("UPDATE app_state SET cdc_processed_through = ?1 WHERE id = 1")
         .bind(&advanced)
         .execute(&pool)
@@ -428,6 +441,7 @@ async fn start_crawl_bootstraps_cdc_cursor_without_rewind() {
         StatusCode::ACCEPTED
     );
     wait_crawl_run(&app).await;
+    settle(&app).await;
 
     let cur2: Option<String> =
         sqlx::query_scalar("SELECT cdc_processed_through FROM app_state WHERE id = 1")

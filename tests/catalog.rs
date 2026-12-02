@@ -16,7 +16,7 @@ use filmfest::store::Store;
 use filmfest::tmdb::TmdbClient;
 use filmfest::web::AppState;
 use filmfest::web::router;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use tower::util::ServiceExt;
 
@@ -29,6 +29,34 @@ fn test_cfg(dir: &Path) -> Config {
 
 async fn make_app(dir: &Path) -> AppState {
     let cfg = test_cfg(dir);
+    let store = Store::init(&cfg, None).await.unwrap();
+    let tmdb = Arc::new(TmdbClient::with_base("http://127.0.0.1:1/p/exports/", "k"));
+    let crawl = CrawlConfig {
+        rps: 100,
+        workers: 4,
+        retries: 1,
+        progress_interval: Duration::ZERO,
+        crawl_limit: None,
+        cache_url: None,
+    };
+    let daemon = Daemon::new(
+        Arc::new(store),
+        "http://127.0.0.1:1/p/exports/".into(),
+        tmdb,
+        crawl,
+        Duration::ZERO,
+    );
+    AppState::new(daemon, filmfest::log::init(), Arc::new(cfg))
+}
+
+/// Like `make_app`, but with a custom `base_url` (the `FILMFEST_BASE_URL`
+/// knob) — for the reverse-proxy / external-URL tests.
+async fn make_app_with_base_url(dir: &Path, base_url: &str) -> AppState {
+    let cfg = Config {
+        data_dir: dir.to_path_buf(),
+        base_url: Some(base_url.to_string()),
+        ..Config::default()
+    };
     let store = Store::init(&cfg, None).await.unwrap();
     let tmdb = Arc::new(TmdbClient::with_base("http://127.0.0.1:1/p/exports/", "k"));
     let crawl = CrawlConfig {
@@ -93,6 +121,49 @@ async fn get(app: &AppState, uri: &str) -> (StatusCode, Value) {
     )
 }
 
+/// POST a JSON body to `uri`; returns `(status, parsed-json)`.
+async fn post_json(app: &AppState, uri: &str, body: &Value) -> (StatusCode, Value) {
+    let res = router(app.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let st = res.status();
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        st,
+        serde_json::from_slice(&body)
+            .unwrap_or(Value::String(String::from_utf8_lossy(&body).into())),
+    )
+}
+
+/// GET `uri`; returns `(status, content-type, body-as-string)` (for the HTML
+/// configure page).
+async fn get_text(app: &AppState, uri: &str) -> (StatusCode, String, String) {
+    let res = router(app.clone())
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let st = res.status();
+    let ct = res
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default();
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (st, ct, String::from_utf8_lossy(&body).into_owned())
+}
+
 // ── seed helpers (direct SQL on the pool; the general movie `release_date` is
 //    a fixed 2020 so the year-slicing test proves the year comes from the
 //    release row, not the film) ────────────────────────────────────────
@@ -108,8 +179,8 @@ async fn insert_movie(
 ) {
     sqlx::query(
         "INSERT INTO tmdb_movies (id, title, original_title, release_date, genres, poster_path, overview, \
-         runtime, details_json, updated_at, updated_by) \
-         VALUES (?1, ?2, ?2, '2020-01-01', ?3, ?4, ?5, ?6, '{}', '2026-01-01T00:00:00Z', 'crawl')",
+         runtime, updated_at, updated_by) \
+         VALUES (?1, ?2, ?2, '2020-01-01', ?3, ?4, ?5, ?6, '2026-01-01T00:00:00Z', 'crawl')",
     )
     .bind(id)
     .bind(title)
@@ -535,4 +606,512 @@ async fn meta_shape_id_poster_releaseinfo_genres() {
         bare.get("poster").is_none(),
         "no poster_path → no poster key"
     );
+}
+
+// ── per-user config (`/{token}/` prefix; the config is stored in the DB) ──
+
+/// Insert a `user_configs` row directly (bypassing the writer) for a test.
+async fn insert_user_config(pool: &SqlitePool, token: &str, config_json: &str) {
+    sqlx::query(
+        "INSERT INTO user_configs (token, config_json, created_at, updated_at) \
+         VALUES (?1, ?2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .bind(token)
+    .bind(config_json)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn manifest_token_adds_user_shelves_to_built_in_four() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path()).await;
+    let pool = app.daemon.store().pool();
+    // A "Venice" film (matches the user shelf's search term).
+    insert_movie(&pool, 60, "A Venice Film", None, None, None, None).await;
+    insert_release(&pool, 60, "2026-09-02", "Venice Film Festival").await;
+    // A stored config with one shelf.
+    insert_user_config(
+        &pool,
+        "tok1",
+        r#"{"shelves":[{"id":"a1b2c3","name":"Venice","search":"venice film festival"}]}"#,
+    )
+    .await;
+
+    let (st, v) = get(&app, "/tok1/manifest.json").await;
+    assert_eq!(st, StatusCode::OK);
+
+    let cats = v["catalogs"].as_array().unwrap();
+    assert_eq!(cats.len(), 5, "built-in four + one user shelf");
+    let ids: Vec<&str> = cats.iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "community.filmfest.cannes",
+            "community.filmfest.tiff",
+            "community.filmfest.berlinale",
+            "community.filmfest.sundance",
+            "community.filmfest.a1b2c3"
+        ]
+    );
+    // The user shelf has the right name + its own year options (2026).
+    let venice = &cats[4];
+    assert_eq!(venice["name"], "Venice");
+    let genre_extra = venice["extra"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "genre")
+        .unwrap();
+    let opts: Vec<&str> = genre_extra["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o.as_str().unwrap())
+        .collect();
+    assert!(
+        opts.contains(&"2026"),
+        "venice year options include 2026, got {opts:?}"
+    );
+}
+
+#[tokio::test]
+async fn manifest_token_unknown_token_falls_back_to_built_in_four() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path()).await;
+    // No `user_configs` row for "nope" → built-in four only, no 500.
+    let (st, v) = get(&app, "/nope/manifest.json").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        v["catalogs"].as_array().unwrap().len(),
+        4,
+        "unknown token → built-in four only"
+    );
+}
+
+#[tokio::test]
+async fn manifest_token_bad_config_json_falls_back_to_built_in_four() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path()).await;
+    let pool = app.daemon.store().pool();
+    // Valid token, malformed JSON → built-in four only, no 500.
+    insert_user_config(&pool, "bad", "not json").await;
+    let (st, v) = get(&app, "/bad/manifest.json").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        v["catalogs"].as_array().unwrap().len(),
+        4,
+        "bad config_json → built-in four only"
+    );
+}
+
+#[tokio::test]
+async fn catalog_token_returns_user_shelf_films() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path()).await;
+    let pool = app.daemon.store().pool();
+    // A "Venice" film (matches the shelf's search) and a "Cannes" film (not).
+    insert_movie(&pool, 70, "A Venice Film", None, None, None, None).await;
+    insert_release(&pool, 70, "2026-09-02", "Venice Film Festival").await;
+    insert_movie(&pool, 71, "A Cannes Film", None, None, None, None).await;
+    insert_release(&pool, 71, "2026-05-13", "Cannes Film Festival").await;
+    insert_user_config(
+        &pool,
+        "tok1",
+        r#"{"shelves":[{"id":"a1b2c3","name":"Venice","search":"venice film festival"}]}"#,
+    )
+    .await;
+
+    let (st, v) = get(&app, "/tok1/catalog/movie/community.filmfest.a1b2c3.json").await;
+    assert_eq!(st, StatusCode::OK);
+    let names: Vec<&str> = v["metas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["A Venice Film"],
+        "only the shelf's search term matches"
+    );
+}
+
+#[tokio::test]
+async fn catalog_token_404_for_unknown_shelf_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path()).await;
+    let pool = app.daemon.store().pool();
+    insert_user_config(
+        &pool,
+        "tok1",
+        r#"{"shelves":[{"id":"a1b2c3","name":"Venice","search":"venice film festival"}]}"#,
+    )
+    .await;
+    // "zzz" is neither a built-in nor in the stored config → 404.
+    let (st, _) = get(&app, "/tok1/catalog/movie/community.filmfest.zzz.json").await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn catalog_token_built_in_matches_no_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path()).await;
+    let pool = app.daemon.store().pool();
+    insert_movie(&pool, 80, "A Cannes Film", None, None, None, None).await;
+    insert_release(&pool, 80, "2026-05-13", "Cannes Film Festival").await;
+    insert_user_config(
+        &pool,
+        "tok1",
+        r#"{"shelves":[{"id":"a1b2c3","name":"Venice","search":"venice film festival"}]}"#,
+    )
+    .await;
+    // Built-in via the token prefix.
+    let (_, v_prefixed) = get(&app, "/tok1/catalog/movie/community.filmfest.cannes.json").await;
+    // Built-in without the prefix.
+    let (_, v_plain) = get(&app, "/catalog/movie/community.filmfest.cannes.json").await;
+    assert_eq!(
+        v_prefixed["metas"], v_plain["metas"],
+        "built-in resolves identically with/without the token prefix"
+    );
+}
+
+// ── I3: the preview endpoint + the configure/save path ──
+
+#[tokio::test]
+async fn search_returns_count_and_films() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path()).await;
+    let pool = app.daemon.store().pool();
+    insert_movie(&pool, 1001, "Venice One", None, None, None, None).await;
+    insert_release(&pool, 1001, "2024-09-01", "Venice Film Festival").await;
+    insert_movie(&pool, 1002, "Venice Two", None, None, None, None).await;
+    insert_release(&pool, 1002, "2024-09-02", "Venice Film Festival").await;
+
+    let (st, v) = get(&app, "/api/search?note=venice&limit=20").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["count"], 2);
+    let films = v["films"].as_array().unwrap();
+    assert_eq!(films.len(), 2);
+    // The films are full metas (the tmdb id + name + the year as releaseInfo).
+    assert_eq!(films[0]["id"], "tmdb:1001");
+    assert_eq!(films[0]["name"], "Venice One");
+    assert_eq!(films[0]["releaseInfo"], "2024");
+    // The notes breakdown: both films share one note.
+    let notes = v["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["note"], "Venice Film Festival");
+    assert_eq!(notes[0]["count"], 2);
+}
+
+#[tokio::test]
+async fn search_notes_breakdown_desc_by_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path()).await;
+    let pool = app.daemon.store().pool();
+    // Three films under "Venice Film Festival", one under "Venice Days" — a
+    // broad term that hits two distinct notes.
+    for i in 0..3 {
+        insert_movie(&pool, 3000 + i, &format!("VFF {i}"), None, None, None, None).await;
+        insert_release(&pool, 3000 + i, "2024-09-01", "Venice Film Festival").await;
+    }
+    insert_movie(&pool, 3100, "Venice Days Film", None, None, None, None).await;
+    insert_release(&pool, 3100, "2024-09-05", "Venice Days").await;
+
+    let (st, v) = get(&app, "/api/search?note=venice&limit=20").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["count"], 4);
+    // The notes are the distinct matched notes, ordered by count DESC.
+    let notes = v["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0]["note"], "Venice Film Festival");
+    assert_eq!(notes[0]["count"], 3);
+    assert_eq!(notes[1]["note"], "Venice Days");
+    assert_eq!(notes[1]["count"], 1);
+}
+
+#[tokio::test]
+async fn search_empty_note_returns_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path()).await;
+    let pool = app.daemon.store().pool();
+    insert_movie(&pool, 1001, "Venice One", None, None, None, None).await;
+    insert_release(&pool, 1001, "2024-09-01", "Venice Film Festival").await;
+
+    // No `note` at all → an empty result (no 500, not "match everything").
+    let (st, v) = get(&app, "/api/search").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["count"], 0);
+    assert!(v["films"].as_array().unwrap().is_empty());
+
+    // An empty `note` → the same.
+    let (st, v) = get(&app, "/api/search?note=").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["count"], 0);
+}
+
+#[tokio::test]
+async fn search_limit_caps_films_but_not_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path()).await;
+    let pool = app.daemon.store().pool();
+    for i in 0..5 {
+        insert_movie(
+            &pool,
+            2000 + i,
+            &format!("Fest {i}"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        insert_release(&pool, 2000 + i, "2024-01-01", "big fest").await;
+    }
+
+    let (st, v) = get(&app, "/api/search?note=fest&limit=2").await;
+    assert_eq!(st, StatusCode::OK);
+    // The count is the full match total; the films are capped at `limit`.
+    assert_eq!(v["count"], 5);
+    assert_eq!(v["films"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn search_note_match_is_exact_phrase_not_reordered() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path()).await;
+    let pool = app.daemon.store().pool();
+    // Exact phrase (matches), reordered words (no match), missing word (no
+    // match) — FTS5 phrase semantics, unlike the old `LIKE %term%`.
+    insert_movie(&pool, 3000, "Exact Phrase", None, None, None, None).await;
+    insert_release(&pool, 3000, "2024-01-01", "Cannes Film Festival").await;
+    insert_movie(&pool, 3001, "Reordered", None, None, None, None).await;
+    insert_release(&pool, 3001, "2024-01-01", "Film Festival Cannes").await;
+    insert_movie(&pool, 3002, "Missing Word", None, None, None, None).await;
+    insert_release(&pool, 3002, "2024-01-01", "Cannes Film").await;
+
+    let (st, v) = get(&app, "/api/search?note=cannes%20film%20festival&limit=10").await;
+    assert_eq!(st, StatusCode::OK);
+    // Only the exact-phrase note matches; reordered + missing-word do not.
+    assert_eq!(v["count"], 1, "exact phrase only, not reordered/missing");
+    assert_eq!(v["films"][0]["name"], "Exact Phrase");
+}
+
+#[tokio::test]
+async fn search_note_match_is_case_insensitive() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path()).await;
+    let pool = app.daemon.store().pool();
+    // Uppercase note matches the lowercase term (FTS5 default tokenizer is
+    // case-insensitive, like the old `lower(note) LIKE`).
+    insert_movie(&pool, 3100, "Upper", None, None, None, None).await;
+    insert_release(&pool, 3100, "2024-01-01", "CANNES FILM FESTIVAL").await;
+
+    let (st, v) = get(&app, "/api/search?note=cannes%20film%20festival&limit=10").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["count"], 1, "case-insensitive phrase match");
+}
+
+#[tokio::test]
+async fn configure_page_serves_html() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path()).await;
+
+    let (st, ct, body) = get_text(&app, "/configure").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ct.starts_with("text/html"), "served as HTML: {ct}");
+    assert!(body.contains("Configure your festival shelves"));
+
+    // The per-user configure URL serves the same page.
+    let (st, _, _) = get_text(&app, "/abc123/configure").await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn save_config_no_token_creates_and_stores() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path()).await;
+
+    // POST /api/config with no `token` → a new short token + the URLs.
+    let (st, v) = post_json(
+        &app,
+        "/api/config",
+        &json!({
+            "shelves": [ { "id": "abc123", "name": "Venice", "search": "venice film festival" } ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = v["token"].as_str().unwrap().to_string();
+    // The token is short (≤ 12 chars) and URL-safe (no `/`, `+`, `=`).
+    assert!(token.len() <= 12, "token too long: {token}");
+    assert!(
+        token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    );
+    assert!(
+        v["install_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/{token}/manifest.json"))
+    );
+    assert!(
+        v["configure_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/{token}/configure"))
+    );
+
+    // The config is stored: the token's manifest serves the user's shelf.
+    let (st, m) = get(&app, &format!("/{token}/manifest.json")).await;
+    assert_eq!(st, StatusCode::OK);
+    let ids: Vec<&str> = m["catalogs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.iter().any(|i| i.ends_with("abc123")));
+}
+
+#[tokio::test]
+async fn save_config_existing_token_updates_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path()).await;
+
+    // Create a config (no token) → get the token.
+    let (st, v) = post_json(
+        &app,
+        "/api/config",
+        &json!({ "shelves": [ { "id": "s1", "name": "Venice", "search": "venice" } ] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = v["token"].as_str().unwrap().to_string();
+
+    // Update in place (same token, a second shelf) → the same token is returned.
+    let (st, v) = post_json(
+        &app,
+        "/api/config",
+        &json!({
+            "token": token,
+            "shelves": [
+                { "id": "s1", "name": "Venice", "search": "venice" },
+                { "id": "s2", "name": "Berlin", "search": "berlin" },
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        v["token"].as_str().unwrap(),
+        token,
+        "the token is stable across edits (stable install URL)"
+    );
+
+    // The manifest reflects the update (both shelves present).
+    let (st, m) = get(&app, &format!("/{token}/manifest.json")).await;
+    assert_eq!(st, StatusCode::OK);
+    let ids: Vec<&str> = m["catalogs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.iter().any(|i| i.ends_with("s1")));
+    assert!(ids.iter().any(|i| i.ends_with("s2")));
+}
+
+#[tokio::test]
+async fn save_config_install_url_uses_base_url() {
+    let dir = tempfile::tempdir().unwrap();
+    // A reverse-proxy external URL (HTTPS, a different host, a path prefix).
+    let app = make_app_with_base_url(dir.path(), "https://films.example.com/filmfest").await;
+
+    let (st, v) = post_json(
+        &app,
+        "/api/config",
+        &json!({ "shelves": [ { "id": "s1", "name": "Venice", "search": "venice" } ] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = v["token"].as_str().unwrap();
+    // The URLs use the external base URL (not the daemon's bind host:port),
+    // including the path prefix.
+    assert_eq!(
+        v["install_url"].as_str().unwrap(),
+        &format!("https://films.example.com/filmfest/{token}/manifest.json")
+    );
+    assert_eq!(
+        v["configure_url"].as_str().unwrap(),
+        &format!("https://films.example.com/filmfest/{token}/configure")
+    );
+}
+
+#[tokio::test]
+async fn manifest_logo_uses_base_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app_with_base_url(dir.path(), "https://films.example.com/filmfest/").await;
+
+    let (st, m) = get(&app, "/manifest.json").await;
+    assert_eq!(st, StatusCode::OK);
+    // The trailing slash is trimmed (no `//logo.png`).
+    assert_eq!(m["logo"], "https://films.example.com/filmfest/logo.png");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_requests_log_at_trace() {
+    use std::sync::MutexGuard;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    // A capturing writer (a thread-local subscriber via `with_default` takes
+    // precedence over the global one from `log::init()` for the request's
+    // thread), so we can assert the per-request trace lines are emitted.
+    struct BufWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+    struct GuardWriter<'a>(MutexGuard<'a, Vec<u8>>);
+    impl<'a> std::io::Write for GuardWriter<'a> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+    impl<'a> MakeWriter<'a> for BufWriter {
+        type Writer = GuardWriter<'a>;
+        fn make_writer(&'a self) -> Self::Writer {
+            GuardWriter(self.0.lock().unwrap())
+        }
+    }
+    let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(BufWriter(buf.clone()))
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path()).await;
+
+    // Run the request with the capturing subscriber as the thread-local default.
+    tokio::task::block_in_place(|| {
+        tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Handle::current().block_on(async {
+                let (st, _) = get(&app, "/manifest.json").await;
+                assert_eq!(st, StatusCode::OK);
+            });
+        });
+    });
+
+    let out = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+    assert!(
+        out.contains("http response"),
+        "no response trace line: {out}"
+    );
+    assert!(
+        !out.contains("http request"),
+        "request line should not be logged: {out}"
+    );
+    assert!(out.contains("/manifest.json"), "no uri in trace: {out}");
 }

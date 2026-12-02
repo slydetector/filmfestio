@@ -28,10 +28,9 @@ pub enum StoreError {
     },
     Open(String),
     Migrate(String),
-    NewerSchema {
-        found: i64,
-        expected: i64,
-    },
+    /// A write job failed (the writer replied with an error, or the channel /
+    /// reply was dropped).
+    Write(String),
 }
 
 impl std::fmt::Display for StoreError {
@@ -44,10 +43,7 @@ impl std::fmt::Display for StoreError {
             ),
             StoreError::Open(e) => write!(f, "failed to open database: {e}"),
             StoreError::Migrate(e) => write!(f, "migrations failed: {e}"),
-            StoreError::NewerSchema { found, expected } => write!(
-                f,
-                "database schema_version {found} is newer than this binary supports ({expected}) — rebuild"
-            ),
+            StoreError::Write(e) => write!(f, "save failed: {e}"),
         }
     }
 }
@@ -118,24 +114,46 @@ impl Store {
             .await
             .map_err(|e| StoreError::Open(e.to_string()))?;
 
-        // 3. Migrations (sqlx) + schema gate.
-        let pre_existing = schema::already_applied(&pool).await;
+        // 3. Migrations (sqlx) + a readable schema-state line on every
+        // startup. `Migrator::run` returns no count, so measure
+        // `_sqlx_migrations` rows before/after (0 on a fresh DB, where the
+        // table doesn't exist yet) to know how many new ones just ran.
+        let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(0);
         schema::MIGRATOR
             .run(&pool)
             .await
             .map_err(|e| StoreError::Migrate(e.to_string()))?;
-        if pre_existing {
-            tracing::info!("schema-v1-present");
-        }
-        let sv: i64 = sqlx::query_scalar("SELECT schema_version FROM app_state WHERE id = 1")
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| StoreError::Migrate(e.to_string()))?;
-        if sv > schema::SCHEMA_VERSION {
-            return Err(StoreError::NewerSchema {
-                found: sv,
-                expected: schema::SCHEMA_VERSION,
-            });
+        // After a successful run, every migration the binary knows is applied,
+        // so the DB row count is the total. `new_applied` is how many just ran.
+        let applied_migrations: Vec<(i64, String)> =
+            sqlx::query_as("SELECT version, description FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .map_err(|e| StoreError::Migrate(e.to_string()))?;
+        let new_applied = applied_migrations.len() as i64 - before;
+        // Reconstruct the migration file name from `version` + `description`
+        // (sqlx stores the description as the filename minus the `NNNN_` prefix
+        // and `.sql` extension, with underscores converted to spaces).
+        let latest = applied_migrations
+            .last()
+            .map(|(v, d)| format!("{:04}_{}.sql", v, d.replace(' ', "_")))
+            .unwrap_or_else(|| "<none>".to_string());
+        if new_applied > 0 {
+            tracing::info!(
+                applied = applied_migrations.len(),
+                new = new_applied,
+                latest,
+                "schema migrated: applied new migration(s)"
+            );
+        } else {
+            tracing::info!(
+                applied = applied_migrations.len(),
+                latest,
+                "schema up to date: all migrations applied"
+            );
         }
 
         // Stamp daemon start (daemon section of app_state).
@@ -207,6 +225,41 @@ impl Store {
         &self.data_dir
     }
 
+    /// Read a user config's raw JSON by its token (the `user_configs` PK).
+    /// `None` if the token is unknown. The web layer parses the JSON into a
+    /// `UserConfig` (the store stays decoupled from the web types).
+    pub async fn get_user_config_json(&self, token: &str) -> Option<String> {
+        let pool = self.pool();
+        sqlx::query_scalar("SELECT config_json FROM user_configs WHERE token = ?")
+            .bind(token)
+            .fetch_optional(&pool)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Save a user config (create if `token` is `None`, else update in place —
+    /// stable token → stable install URL). Goes through the single writer task.
+    /// Returns the token.
+    pub async fn save_user_config(
+        &self,
+        token: Option<String>,
+        config_json: &str,
+    ) -> Result<String, StoreError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.writer_tx()
+            .send(WriteJob::SaveUserConfig {
+                token,
+                config_json: config_json.to_string(),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| StoreError::Write("writer channel closed".to_string()))?;
+        rx.await
+            .map_err(|_| StoreError::Write("writer reply dropped".to_string()))?
+            .map_err(StoreError::Write)
+    }
+
     /// Clean shutdown: drain the writer, checkpoint WAL (TRUNCATE), close
     /// the pool. The flock is released when `self` drops / the process
     /// exits.
@@ -273,6 +326,7 @@ mod tests {
             tmdb_api_key: "k".into(),
             port: 0,
             host: "0.0.0.0".into(),
+            base_url: None,
             data_dir: dir.to_path_buf(),
             catalog_page_size: crate::web::catalog::PAGE_SIZE,
             max_seed_records: None,
@@ -345,23 +399,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_gate_rejects_newer_schema() {
-        let dir = tempfile::tempdir().unwrap();
-        let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
-        sqlx::query("UPDATE app_state SET schema_version = 99 WHERE id = 1")
-            .execute(&s.pool())
-            .await
-            .unwrap();
-        s.close().await.unwrap();
-        drop(s); // release the flock before re-init
-        let err = Store::init(&test_cfg(dir.path()), None).await.unwrap_err();
-        assert!(
-            matches!(err, StoreError::NewerSchema { found: 99, .. }),
-            "got {err:?}"
-        );
-    }
-
-    #[tokio::test]
     async fn load_seed_rows() {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
@@ -408,7 +445,7 @@ mod tests {
         // Pre-existing movies: 1, 2, 3.
         for id in 1..=3i64 {
             sqlx::query(
-                "INSERT INTO tmdb_movies (id, title, details_json, updated_at, updated_by) VALUES (?1, ?2, '{}', '2026-01-01T00:00:00Z', 'crawl')",
+                "INSERT INTO tmdb_movies (id, title, updated_at, updated_by) VALUES (?1, ?2, '2026-01-01T00:00:00Z', 'crawl')",
             )
             .bind(id)
             .bind(format!("T{id}"))
@@ -471,11 +508,10 @@ mod tests {
             .map(|i| {
                 let pool = s.pool();
                 tokio::spawn(async move {
-                    let v: i64 =
-                        sqlx::query_scalar("SELECT schema_version FROM app_state WHERE id = 1")
-                            .fetch_one(&pool)
-                            .await
-                            .unwrap();
+                    let v: i64 = sqlx::query_scalar("SELECT id FROM app_state WHERE id = 1")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
                     (i, v)
                 })
             })
@@ -515,7 +551,6 @@ mod tests {
                 homepage: None,
                 poster_path: Some("/p.jpg".into()),
                 backdrop_path: None,
-                details_json: format!("{{\"id\":{id}}}"),
             },
             releases: vec![
                 ReleaseRow {

@@ -84,3 +84,25 @@ make run` (fresh data dir auto-seeds then auto-crawls).
 | M2.12 | No full-corpus buffer: the pool streams `ids` via `buffer_unordered(workers)` + one bounded writer queue (64) + `workers` in-flight responses; a 10 000-id run stays flat in RSS (`/proc/<pid>/status` VmRSS) |
 | M2.13 | `cargo test --test crawl_pool progress_line_format` + live: a short-interval run logs `crawl in progress: done/total (pct) rate/s eta/s ok=… not_found=… failed=… rate_limited=…` each tick + a final `crawl complete … duration="…"` |
 | M2.14 | This section — every row re-verified end-to-end against live TMDB (10 000-record crawls at 38/100/200/500 rps: 100% ok, 0 not_found, 0 failed) |
+
+## Verifying M4 — exact command per criterion
+
+Criteria M4.1–M4.10 are defined in `docs/11_m4_increments.md`. The catalog
+surface is per-user: the **built-in four** festival shelves (always present)
+plus a user's own shelves (each a release-`note` search term), stored
+server-side and keyed by a short token (`/{token}/manifest.json`). The
+`/configure` page is where a user tries a term, sees the live preview, and
+names it into a shelf.
+
+| # | Command / check |
+| --- | --- |
+| M4.1 | `make check` |
+| M4.2 | `cargo test --test catalog` (the four-catalog manifest, `genre` = the distinct premiere years, `search` + `skip`; the token-prefixed manifest adds the user's shelves on top of the built-in four) |
+| M4.3 | `cargo test --test catalog` (the catalog route per festival id; unknown id → 404; a user-shelf catalog → its search term; unknown shelf id → 404) |
+| M4.4 | `cargo test --test catalog` (year slicing, from the matched release row not the film's general `release_date`) |
+| M4.5 | `cargo test --test catalog` (genre slicing; year + genre combine into one query) |
+| M4.6 | `cargo test --test catalog` (`skip` offset; `year DESC, title` ordering; the page bound) |
+| M4.7 | `cargo test --test catalog` (the meta shape: `tmdb:{id}`, `name`, `poster`, `releaseInfo`, `genres`; deduped by movie id) |
+| M4.8 | **Manual**: install `http://<host>:<port>/manifest.json` in AIOStreams → the four shelves render; pick a year/genre → the grid filters; a film's `tmdb:{id}` resolves to the TMDB addon's detail page. **Per-user**: open `/configure`, try a term (e.g. `venice film festival`), see the preview, name it ("Venice"), Add, Save → copy the returned install URL into AIOStreams → the new shelf appears and filters correctly; the built-in four are still there. Edit later via `/{token}/configure` → the same install URL reflects the change (no re-copy). |
+| M4.9 | `make check` (the existing daemon surface + its tests are unchanged and pass) |
+| M4.10 | `cargo test --test catalog` (shorts excluded by default: `runtime < 60` omitted, `runtime >= 60` / NULL kept) |

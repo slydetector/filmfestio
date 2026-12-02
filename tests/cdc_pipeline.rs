@@ -121,8 +121,8 @@ async fn set_cursor(store: &Store, d: &str) {
 /// test.
 async fn seed_movie_row(store: &Store, id: i64) {
     sqlx::query(
-        "INSERT INTO tmdb_movies (id, title, original_title, original_language, updated_at, updated_by, details_json) \
-         VALUES (?1, 'Film', 'Film', 'en', '2026-07-01T00:00:00Z', 'crawl', '{}')",
+        "INSERT INTO tmdb_movies (id, title, original_title, original_language, updated_at, updated_by) \
+         VALUES (?1, 'Film', 'Film', 'en', '2026-07-01T00:00:00Z', 'crawl')",
     )
     .bind(id)
     .execute(&store.pool())

@@ -137,6 +137,21 @@ config: z.object({
   `config: { schema: Settings, secret: env.CONFIG_SECRET }`. Changing the
   secret invalidates every URL made with the old one. Keep reading old URLs by
   passing your own `encoding: { encode, decode }`.
+- **Confirmed 2026-12-01 against the AIOStreams server** (`packages/core/src/utils/general.ts`,
+  `base64EncodeJSON`): the config path segment is **base64url, no padding**
+  (RFC 4648 §5) — base64 with `+`→`-`, `/`→`_`, trailing `=` stripped. Decode
+  with a no‑pad URL‑safe base64 engine, then JSON‑parse. (The earlier "lz‑string
+  JSON" note in `11_m4_increments.md` was wrong.)
+- **Stateless vs. stateful (our decision, 2026-12-01):** the SDK's default is
+  **stateless** — the whole config rides in the URL (base64 JSON). That's the
+  ecosystem norm (58/94 AIOStreams presets; Torrentio uses URL‑encoded key/value
+  segments). The alternative is **stateful** — the config is stored server‑side
+  and the URL carries a short token (AIOMetadata: UUID/alias → DB). We chose
+  **stateful** (token → `user_configs` table) because a stateless URL *changes on
+  every edit*, forcing the user to re‑copy it into AIOStreams; a stable token
+  means the install URL is copied once and edits propagate on AIOStreams' manifest
+  re‑poll. Trade‑off: the URL is only valid on the instance that owns the DB
+  (fine for self‑hosted). See `11_m4_increments.md` I2.
 
 ### The configure page
 

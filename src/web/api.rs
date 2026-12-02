@@ -16,6 +16,7 @@ use std::str::FromStr;
 use crate::log::{self, RING_SIZE};
 
 use super::AppState;
+use super::catalog;
 
 /// `SELECT 1` probe on the read pool (503 when it fails).
 pub async fn db_probe(pool: &SqlitePool) -> bool {
@@ -515,4 +516,67 @@ pub(crate) async fn pause(State(s): State<AppState>) -> JsonResponse<Value> {
 pub(crate) async fn resume(State(s): State<AppState>) -> JsonResponse<Value> {
     s.daemon.resume().await;
     JsonResponse(json!({ "state": "steady" }))
+}
+
+/// The `POST /api/config` body: an optional token (absent = create a new config;
+/// present = update that config in place) + the shelves.
+#[derive(Deserialize)]
+pub struct SaveConfigBody {
+    token: Option<String>,
+    shelves: Vec<catalog::Shelf>,
+}
+
+/// Save a user config: `POST /api/config` with `{ token?, shelves }`. No
+/// `token` → create (a new short token); a `token` → update in place (stable
+/// token → stable install URL). Returns `{ token, install_url, configure_url }`.
+pub(crate) async fn save_config(
+    State(s): State<AppState>,
+    Json(body): Json<SaveConfigBody>,
+) -> Result<JsonResponse<Value>, ApiError> {
+    let config = catalog::UserConfig {
+        shelves: body.shelves,
+    };
+    let config_json = serde_json::to_string(&config).map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": e.to_string() }),
+        )
+    })?;
+    let token = s
+        .daemon
+        .store()
+        .save_user_config(body.token, &config_json)
+        .await
+        .map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": e.to_string() }),
+            )
+        })?;
+    let base = super::base_url(&s.cfg);
+    Ok(Json(json!({
+        "token": token,
+        "install_url": format!("{base}/{token}/manifest.json"),
+        "configure_url": format!("{base}/{token}/configure"),
+    })))
+}
+
+/// The `GET /api/config` query params: an optional token.
+#[derive(Deserialize)]
+pub struct GetConfigParams {
+    token: Option<String>,
+}
+
+/// Read a user config: `GET /api/config?token=…` → `{ token, shelves }`. No
+/// token / unknown token → `{ token: null, shelves: [] }` (the configure page
+/// loads an existing config this way).
+pub async fn get_config(
+    State(s): State<AppState>,
+    Query(params): Query<GetConfigParams>,
+) -> impl IntoResponse {
+    let shelves = match &params.token {
+        Some(t) => catalog::load_user_config(&s, t).await.shelves,
+        None => vec![],
+    };
+    JsonResponse(json!({ "token": params.token, "shelves": shelves }))
 }

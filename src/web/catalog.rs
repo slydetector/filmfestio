@@ -7,7 +7,7 @@
 //! is by **year** (the matched release row's `release_date` year) and **genre**
 //! (a case-insensitive match on the film's comma-separated `genres`).
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json as JsonResponse, Response};
 use serde_json::{Value, json};
@@ -86,6 +86,55 @@ impl Festival {
     ];
 }
 
+/// One user-defined shelf: a release-`note` search term with a name. The
+/// catalog id is `{ADDON_ID}.{id}`.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct Shelf {
+    /// A stable, client-generated token — the catalog id suffix. Stable across
+    /// reorders/removals so AIOStreams' per-id cache stays valid.
+    pub id: String,
+    /// The shelf display name (the manifest `name`).
+    pub name: String,
+    /// The release-`note` search term (same match as the built-in festivals).
+    pub search: String,
+}
+
+/// The decoded per-user config: `{ "shelves": [ … ] }`. The built-in four are
+/// implicit (never in the config). An empty / absent / malformed config yields
+/// an empty `shelves` (the built-in four only).
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+pub struct UserConfig {
+    /// The user's shelves (any number). `#[serde(default)]` so `{}` decodes to
+    /// no shelves.
+    #[serde(default)]
+    pub shelves: Vec<Shelf>,
+}
+
+/// Load a user config by token (the `user_configs` PK): fetch the stored JSON
+/// and parse it. Unknown token / bad JSON → an empty config (the built-in four
+/// only), never a 500.
+pub async fn load_user_config(s: &AppState, token: &str) -> UserConfig {
+    match s.daemon.store().get_user_config_json(token).await {
+        Some(json) => serde_json::from_str(&json).unwrap_or_default(),
+        None => UserConfig::default(),
+    }
+}
+
+/// The `note` search string for a catalog id: a built-in festival's curated
+/// `note_search`, or a user shelf's `search` (looked up by the id's suffix).
+/// `None` for an id that is neither a built-in nor in the config.
+pub fn resolve_search(id: &str, config: &UserConfig) -> Option<String> {
+    let suffix = id.rsplit_once('.').map(|(_, s)| s)?;
+    if let Some(f) = Festival::from_catalog_id(id) {
+        return Some(f.note_search().to_string());
+    }
+    config
+        .shelves
+        .iter()
+        .find(|s| s.id == suffix)
+        .map(|s| s.search.clone())
+}
+
 /// One film row from the catalog query.
 #[derive(sqlx::FromRow)]
 struct FilmRow {
@@ -97,31 +146,57 @@ struct FilmRow {
     year: Option<String>,
 }
 
-/// A festival's distinct premiere years, newest first (the `genre` options).
-async fn year_options(pool: &SqlitePool, f: Festival) -> Value {
+/// An FTS5 phrase query for a search term: matched as an exact phrase (all
+/// words, in order, case-insensitive). Internal `"` are escaped by doubling.
+/// Replaces the old leading-wildcard `lower(note) LIKE '%term%'` full scan.
+fn fts_phrase(term: &str) -> String {
+    format!("\"{}\"", term.trim().replace('"', "\"\""))
+}
+
+/// The distinct premiere years for a `note` search term, newest first (the
+/// `genre` options). Used for both the built-in festivals and user shelves.
+/// The note match is an FTS5 phrase query (`release_note_fts MATCH ?`), not a
+/// `LIKE` full scan.
+async fn year_options(pool: &SqlitePool, search: &str) -> Value {
     let years: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT substr(release_date,1,4) FROM tmdb_releases \
-         WHERE type = 1 AND lower(note) LIKE ? AND release_date IS NOT NULL \
+        "SELECT DISTINCT substr(r.release_date, 1, 4) \
+         FROM release_note_fts f JOIN tmdb_releases r ON r.rowid = f.rowid \
+         WHERE f.note MATCH ? AND r.type = 1 AND r.release_date IS NOT NULL \
          ORDER BY 1 DESC",
     )
-    .bind(format!("%{}%", f.note_search()))
+    .bind(fts_phrase(search))
     .fetch_all(pool)
     .await
     .unwrap_or_default();
     Value::Array(years.into_iter().map(Value::from).collect())
 }
 
-/// The four festival catalogs (the manifest's `catalogs` array). Each `genre`
-/// extra's `options` are that festival's distinct premiere years (newest first);
-/// the `search` and `skip` extras round out the standard set.
-pub async fn manifest_catalogs(pool: &SqlitePool, page_size: i64) -> Value {
-    let mut catalogs = Vec::with_capacity(Festival::ALL.len());
+/// The manifest's `catalogs` array: the built-in four festival catalogs
+/// **plus** one catalog per user shelf in `config`. Each `genre` extra's
+/// `options` are that shelf's distinct premiere years (newest first); the
+/// `search` and `skip` extras round out the standard set.
+pub async fn manifest_catalogs(pool: &SqlitePool, page_size: i64, config: &UserConfig) -> Value {
+    let mut catalogs = Vec::with_capacity(Festival::ALL.len() + config.shelves.len());
     for f in Festival::ALL {
-        let years = year_options(pool, f).await;
+        let years = year_options(pool, f.note_search()).await;
         catalogs.push(json!({
             "type": "movie",
             "id": format!("{}.{}", ADDON_ID, f.id_suffix()),
             "name": f.display_name(),
+            "pageSize": page_size,
+            "extra": [
+                { "name": "genre", "options": years, "isRequired": false },
+                { "name": "search" },
+                { "name": "skip" }
+            ]
+        }));
+    }
+    for shelf in &config.shelves {
+        let years = year_options(pool, &shelf.search).await;
+        catalogs.push(json!({
+            "type": "movie",
+            "id": format!("{}.{}", ADDON_ID, shelf.id),
+            "name": shelf.name,
             "pageSize": page_size,
             "extra": [
                 { "name": "genre", "options": years, "isRequired": false },
@@ -157,40 +232,54 @@ fn parse_extra(extra: &str) -> (Option<String>, Option<String>, i64) {
     (year, search, skip)
 }
 
-/// The catalog query for one festival, optional year + genre, one page.
+/// The catalog query for one shelf's `note` search term, optional year + genre,
+/// one page. (Built-in festivals and user shelves both reduce to a search
+/// string, so the query is shared.)
+///
+/// The inner subquery dedupes on `(movie_id, year)` — the lightweight columns —
+/// then the outer query joins `tmdb_movies` for the wide columns (title/poster/
+/// genres/overview) only on the surviving rows. Equivalent to the old
+/// `SELECT DISTINCT m.id, …, year`: `tmdb_movies.id` is the PK, so those columns
+/// are fixed per film and both forms yield one row per `(id, year)` pair. The
+/// year filter lives in the subquery (it's on `r.release_date`); the genre
+/// filter lives in the outer join (it's on `m.genres`).
 async fn films(
     pool: &SqlitePool,
-    festival: Festival,
+    search: &str,
     year: Option<&str>,
     genre: Option<&str>,
     skip: i64,
     page_size: i64,
 ) -> Result<Vec<FilmRow>, sqlx::Error> {
-    let search = festival.note_search();
-    let mut q = String::from(
-        "SELECT DISTINCT m.id, m.title, m.poster_path, m.genres, m.overview, \
-         substr(r.release_date, 1, 4) AS year \
-         FROM tmdb_releases r JOIN tmdb_movies m ON m.id = r.movie_id \
-         WHERE r.type = 1 AND lower(r.note) LIKE ?1 \
-          AND r.release_date IS NOT NULL \
-          AND (m.runtime IS NULL OR m.runtime >= 60)",
+    let mut inner = String::from(
+        "SELECT DISTINCT r.movie_id, substr(r.release_date, 1, 4) AS year \
+         FROM release_note_fts f JOIN tmdb_releases r ON r.rowid = f.rowid \
+         WHERE f.note MATCH ?1 \
+          AND r.type = 1 \
+          AND r.release_date IS NOT NULL",
     );
     let mut next = 2usize;
     if year.is_some() {
-        q.push_str(&format!(" AND substr(r.release_date, 1, 4) = ?{next}"));
+        inner.push_str(&format!(" AND substr(r.release_date, 1, 4) = ?{next}"));
         next += 1;
     }
+    let mut q = format!(
+        "SELECT m.id, m.title, m.poster_path, m.genres, m.overview, t.year \
+         FROM ({inner}) t \
+         JOIN tmdb_movies m ON m.id = t.movie_id \
+          AND (m.runtime IS NULL OR m.runtime >= 60)"
+    );
     if genre.is_some() {
         q.push_str(&format!(" AND lower(m.genres) LIKE ?{next}"));
         next += 1;
     }
     q.push_str(&format!(
-        " ORDER BY year DESC, m.title LIMIT ?{next} OFFSET ?{}",
+        " ORDER BY t.year DESC, m.title LIMIT ?{next} OFFSET ?{}",
         next + 1
     ));
 
     let mut query = sqlx::query_as::<_, FilmRow>(sqlx::AssertSqlSafe(q.as_str()));
-    query = query.bind(format!("%{search}%"));
+    query = query.bind(fts_phrase(search));
     if let Some(y) = year {
         query = query.bind(y);
     }
@@ -201,8 +290,55 @@ async fn films(
     query.fetch_all(pool).await
 }
 
-/// Build the `{ "metas": [ … ] }` payload from catalog rows.
-fn to_metas(rows: Vec<FilmRow>) -> Value {
+/// The total distinct films matching a `note` search term — the same match +
+/// shorts filter as the catalog query, with no year/genre/limit. (The preview
+/// endpoint's `count`.)
+async fn count_films(pool: &SqlitePool, search: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT m.id) \
+         FROM release_note_fts f JOIN tmdb_releases r ON r.rowid = f.rowid \
+         JOIN tmdb_movies m ON m.id = r.movie_id \
+         WHERE f.note MATCH ?1 \
+         AND r.type = 1 AND r.release_date IS NOT NULL \
+         AND (m.runtime IS NULL OR m.runtime >= 60)",
+    )
+    .bind(fts_phrase(search))
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0)
+}
+
+/// A distinct release `note` a search term matched, with the count of films
+/// that note matched (the preview endpoint's "what am I matching" table row).
+#[derive(sqlx::FromRow)]
+struct NoteCount {
+    note: String,
+    cnt: i64,
+}
+
+/// The distinct release `note` values a search term matches, with the count of
+/// films each note matched, ordered by count DESC (then note for stable ties).
+/// Same match + shorts filter as the catalog query. (The preview endpoint's
+/// "what am I matching" breakdown — an FTS5 phrase can hit several notes.)
+async fn note_breakdown(pool: &SqlitePool, search: &str) -> Vec<NoteCount> {
+    sqlx::query_as(
+        "SELECT r.note, COUNT(DISTINCT m.id) AS cnt \
+         FROM release_note_fts f JOIN tmdb_releases r ON r.rowid = f.rowid \
+         JOIN tmdb_movies m ON m.id = r.movie_id \
+         WHERE f.note MATCH ?1 \
+         AND r.type = 1 AND r.release_date IS NOT NULL \
+         AND (m.runtime IS NULL OR m.runtime >= 60) \
+         GROUP BY r.note ORDER BY cnt DESC, r.note",
+    )
+    .bind(fts_phrase(search))
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+}
+
+/// Build the metas array from catalog rows (the shared meta builder for the
+/// catalog route and the preview endpoint).
+fn metas_array(rows: Vec<FilmRow>) -> Value {
     let metas: Vec<Value> = rows
         .into_iter()
         .filter_map(|r| {
@@ -235,13 +371,25 @@ fn to_metas(rows: Vec<FilmRow>) -> Value {
             Some(meta)
         })
         .collect();
-    json!({ "metas": metas })
+    Value::Array(metas)
 }
 
-/// The catalog core: map the id → festival, parse the extra (year/genre/skip),
-/// run the query, and return the metas. Unknown id → 404.
-async fn catalog_core(s: &AppState, id: &str, extra: Option<&str>) -> Response {
-    let Some(festival) = Festival::from_catalog_id(id) else {
+/// Build the `{ "metas": [ … ] }` payload from catalog rows.
+fn to_metas(rows: Vec<FilmRow>) -> Value {
+    json!({ "metas": metas_array(rows) })
+}
+
+/// The catalog core: resolve the id → a `note` search string (a built-in
+/// festival or a user shelf from `config`), parse the extra (year/genre/skip),
+/// run the query, and return the metas. Unknown id (neither built-in nor in the
+/// config) → 404.
+async fn catalog_core(
+    s: &AppState,
+    id: &str,
+    extra: Option<&str>,
+    config: &UserConfig,
+) -> Response {
+    let Some(search) = resolve_search(id, config) else {
         return (
             StatusCode::NOT_FOUND,
             JsonResponse(json!({ "error": format!("unknown catalog {id:?}") })),
@@ -252,7 +400,7 @@ async fn catalog_core(s: &AppState, id: &str, extra: Option<&str>) -> Response {
     let pool = s.daemon.store().pool();
     match films(
         &pool,
-        festival,
+        &search,
         year.as_deref(),
         genre.as_deref(),
         skip,
@@ -262,7 +410,7 @@ async fn catalog_core(s: &AppState, id: &str, extra: Option<&str>) -> Response {
     {
         Ok(rows) => JsonResponse(to_metas(rows)).into_response(),
         Err(e) => {
-            tracing::error!(%e, festival = ?festival, "catalog query failed");
+            tracing::error!(%e, catalog = %id, "catalog query failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 JsonResponse(json!({ "error": "catalog query failed" })),
@@ -295,12 +443,62 @@ fn split_catalog_path(path: &str) -> (&str, Option<&str>) {
 /// `{id}.json` or `{id}/{extra}.json` — the `.json` sits in the same path
 /// segment as the id/extra, which `matchit` cannot express as `{param}.json`.
 /// We capture the whole tail and split it ourselves.
+/// The catalog route (no config prefix): the built-in four only.
 pub async fn catalog(
     State(s): State<AppState>,
     Path((path,)): Path<(String,)>,
 ) -> impl IntoResponse {
     let (id, extra) = split_catalog_path(&path);
-    catalog_core(&s, id, extra).await
+    catalog_core(&s, id, extra, &UserConfig::default()).await
+}
+
+/// The catalog route with a `/{token}/` prefix: the built-in four plus the
+/// config's shelves (looked up in the DB by token).
+pub async fn catalog_token(
+    State(s): State<AppState>,
+    Path((token, path)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let user_config = load_user_config(&s, &token).await;
+    let (id, extra) = split_catalog_path(&path);
+    catalog_core(&s, id, extra, &user_config).await
+}
+
+/// The preview endpoint's query params: a raw `note` term + an optional `limit`.
+#[derive(serde::Deserialize)]
+pub struct SearchParams {
+    note: Option<String>,
+    limit: Option<i64>,
+}
+
+/// The preview endpoint: `GET /api/search?note=<term>&limit=<n>` →
+/// `{ count, films }`. A raw `note` term (not a saved shelf id); read-only. The
+/// `count` is the total matches; `films` is the first `limit` metas (the same
+/// meta shape as the catalog, shorts excluded as in the catalog). Empty term →
+/// `{ count: 0, films: [] }`.
+pub async fn search(
+    State(s): State<AppState>,
+    Query(params): Query<SearchParams>,
+) -> impl IntoResponse {
+    let term = params
+        .note
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_default();
+    if term.is_empty() {
+        return JsonResponse(json!({ "count": 0, "films": [], "notes": [] })).into_response();
+    }
+    let limit = params.limit.unwrap_or(20).clamp(1, 100);
+    let pool = s.daemon.store().pool();
+    let count = count_films(&pool, &term).await;
+    let rows = films(&pool, &term, None, None, 0, limit)
+        .await
+        .unwrap_or_default();
+    let notes: Vec<Value> = note_breakdown(&pool, &term)
+        .await
+        .into_iter()
+        .map(|nc| json!({ "note": nc.note, "count": nc.cnt }))
+        .collect();
+    JsonResponse(json!({ "count": count, "films": metas_array(rows), "notes": notes }))
+        .into_response()
 }
 
 #[cfg(test)]
@@ -385,6 +583,34 @@ mod tests {
         assert_eq!(
             split_catalog_path("community.filmfest.tiff/skip=40"),
             ("community.filmfest.tiff", Some("skip=40"))
+        );
+    }
+
+    #[test]
+    fn resolve_search_built_in_user_and_unknown() {
+        let cfg = UserConfig {
+            shelves: vec![Shelf {
+                id: "a1b2c3".into(),
+                name: "Venice".into(),
+                search: "venice film festival".into(),
+            }],
+        };
+        // Built-in festival.
+        assert_eq!(
+            resolve_search("community.filmfest.cannes", &cfg).as_deref(),
+            Some("cannes film festival")
+        );
+        // User shelf.
+        assert_eq!(
+            resolve_search("community.filmfest.a1b2c3", &cfg).as_deref(),
+            Some("venice film festival")
+        );
+        // Unknown (neither built-in nor in the config).
+        assert_eq!(resolve_search("community.filmfest.zzz", &cfg), None);
+        // Empty config → only built-ins resolve.
+        assert_eq!(
+            resolve_search("community.filmfest.a1b2c3", &UserConfig::default()),
+            None
         );
     }
 }

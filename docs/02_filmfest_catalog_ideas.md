@@ -56,6 +56,23 @@ the IMDb id carried in the meta's `ids` object for cross-linking.*
 
 ## Decisions
 
+- 2026-12-01: **Per-user config (built-in four + user shelves), stateful
+  (token → stored config)** — M4's surface is **built-in four + per-user
+  shelves**, not a purely static manifest. The manifest always serves the
+  built-in four festival catalogs (Cannes, TIFF, Berlinale, Sundance); on top,
+  each user defines **any number of their own shelves** (each a release-`note`
+  search term + a name). The shelves are **stored server-side** in the daemon's
+  DB (`user_configs` table), keyed by a **short random token**; the install URL
+  carries just the token (`/{token}/manifest.json`), *not* the config — so the
+  URL stays short and **stable** (edits update the row in place; the user
+  copy/pastes the URL **once**). This is the **stateful** pattern (AIOMetadata's
+  UUID→DB), *not* the ecosystem-norm **stateless** pattern (base64 JSON in the
+  URL — 58/94 AIOStreams presets), chosen because a stateless URL changes on
+  every edit and forces a re-copy into AIOStreams. A **`/configure` page**
+  (token-addressed) + **`/api/search` preview endpoint** let a user try-out a
+  term, name it into a shelf, Save, and get the install URL. **Supersedes** the
+  2026-11-19 "no per-user config prefix, no dynamic manifest, no configure
+  page" (the built-in four are kept). See `11_m4_increments.md` I2/I3.
 - 2026-11-19: **M4 (MVP) surface** — **4 hardcoded festival catalogs**
   (Cannes, TIFF, Berlinale, Sundance) on a **static manifest**: no per-user
   config prefix, no dynamic manifest, no configure page, no festival search

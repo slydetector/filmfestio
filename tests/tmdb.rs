@@ -36,9 +36,6 @@ async fn parse_minotaur_fixture_to_flat_columns() {
     assert_eq!(m.spoken_languages, "Pусский");
     assert_eq!(m.budget, Some(7_500_000));
     assert_eq!(m.revenue, Some(386_999));
-    // details_json is a valid, compact re-serialization of the object.
-    let v: serde_json::Value = serde_json::from_str(&m.details_json).unwrap();
-    assert_eq!(v.get("id").and_then(|x| x.as_i64()), Some(848700));
 }
 
 #[test]

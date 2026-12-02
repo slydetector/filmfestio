@@ -17,7 +17,7 @@ test: ## Run the test suite
 	cargo test
 
 run: ## Run the daemon (filmfestd serve)
-	cargo run -- serve
+	cargo run --release -- serve
 
 resetdb: ## Reset the database (removes filmfest.db + lock; dir is kept; next run re-seeds)
 	@echo "resetting database in $(DATA_DIR)"

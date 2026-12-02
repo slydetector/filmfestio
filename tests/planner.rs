@@ -33,8 +33,8 @@ async fn seed_ids(store: &Store, ids: &[(i64, f64)]) {
 /// existence is what the planner excludes).
 async fn fetched(store: &Store, id: i64) {
     sqlx::query(
-        "INSERT INTO tmdb_movies (id, details_json, updated_at, updated_by) \
-         VALUES (?1, '{}', '2026-01-01T00:00:00Z', 'crawl')",
+        "INSERT INTO tmdb_movies (id, updated_at, updated_by) \
+         VALUES (?1, '2026-01-01T00:00:00Z', 'crawl')",
     )
     .bind(id)
     .execute(&store.pool())

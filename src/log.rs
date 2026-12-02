@@ -64,7 +64,9 @@ where
             }
         }
 
-        // ...and to stdout.
+        // ...and to stdout. Rendering again (rather than reusing `s`) lets the
+        // default format apply ANSI colors to a terminal — a string buffer
+        // reports `is_ansi() = false`, so `s` is always clean for the ring.
         fmt.format_event(ctx, writer, event)?;
         Ok(())
     }

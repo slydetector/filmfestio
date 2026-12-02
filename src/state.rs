@@ -741,6 +741,13 @@ impl Daemon {
             .fetch_one(&self.store.pool())
             .await
             .unwrap_or(0);
+        // The run row and the app_state rollups (incl. the CDC cursor bootstrap)
+        // commit atomically, so a reader that sees the run row also sees the
+        // cursor — no window where the run is recorded but the cursor is unset.
+        let Ok(mut tx) = self.store.pool().begin().await else {
+            tracing::error!("failed to begin the crawl-run transaction");
+            return;
+        };
         if let Err(e) = sqlx::query(
             "INSERT INTO tmdb_runs (kind, detail, ids, upserts, not_found, failures, duration_ms, started_at, finished_at) VALUES ('crawl', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
@@ -752,7 +759,7 @@ impl Daemon {
         .bind(report.duration_ms)
         .bind(started.to_string())
         .bind(fin.to_string())
-        .execute(&self.store.pool())
+        .execute(&mut *tx)
         .await
         {
             tracing::error!(%e, "failed to record crawl run");
@@ -764,19 +771,21 @@ impl Daemon {
             // that a CDC run has already advanced.
             let today = Timestamp::now().to_zoned_datetime(TimeZone::UTC).date();
             let yesterday_utc = (today - Span::new().days(1)).to_string();
-            match sqlx::query(
+            if let Err(e) = sqlx::query(
                 "UPDATE app_state SET crawl_started_at = ?1, crawl_finished_at = ?2, movies_ok = ?3, cdc_processed_through = COALESCE(cdc_processed_through, ?4) WHERE id = 1",
             )
             .bind(started.to_string())
             .bind(fin.to_string())
             .bind(movie_count)
             .bind(&yesterday_utc)
-            .execute(&self.store.pool())
+            .execute(&mut *tx)
             .await
             {
-                Ok(_) => {}
-                Err(e) => tracing::error!(%e, "failed to update crawl rollups"),
+                tracing::error!(%e, "failed to update crawl rollups");
             }
+        }
+        if let Err(e) = tx.commit().await {
+            tracing::error!(%e, "failed to commit the crawl-run transaction");
         }
     }
 

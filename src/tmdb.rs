@@ -115,8 +115,6 @@ pub struct MovieCols {
     pub homepage: Option<String>,
     pub poster_path: Option<String>,
     pub backdrop_path: Option<String>,
-    /// The full detail object, re-serialized compact (lossless).
-    pub details_json: String,
 }
 
 /// A parsed movie: the flat columns plus its (dedup-at-insert) release rows.
@@ -338,8 +336,6 @@ async fn parse_retry_after(resp: reqwest::Response) -> Option<Duration> {
 pub fn parse_movie(body: &str) -> Result<MoviePayload, TmdbError> {
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|e| TmdbError::BadBody(e.to_string()))?;
-    // Compact re-serialization of the whole object = the lossless payload.
-    let details_json = value.to_string();
     let raw: Raw = serde_json::from_value(value).map_err(|e| TmdbError::BadBody(e.to_string()))?;
 
     let movie = MovieCols {
@@ -366,7 +362,6 @@ pub fn parse_movie(body: &str) -> Result<MoviePayload, TmdbError> {
         homepage: nz(raw.homepage),
         poster_path: nz(raw.poster_path),
         backdrop_path: nz(raw.backdrop_path),
-        details_json,
     };
     let releases = raw
         .release_dates

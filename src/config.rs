@@ -5,6 +5,7 @@
 //! | `TMDB_API_KEY`      | — (required)  | TMDB v3 API key                  |
 //! | `FILMFEST_PORT`     | `7000`        | HTTP bind port                   |
 //! | `FILMFEST_HOST`     | `0.0.0.0`     | HTTP bind host                   |
+//! | `FILMFEST_BASE_URL`  | (unset = `http://{host}:{port}`) | The external base URL (behind a reverse proxy); used for the install/configure URLs + the manifest logo |
 //! | `FILMFEST_DATA_DIR` | `filmfest-data/` | Data dir (SQLite db lives here)|
 //! | `FILMFEST_CATALOG_PAGE_SIZE` | `40`  | Catalog items per page (the SQL `LIMIT`); raise it to fit a whole festival on one page (e.g. for a full-catalog shuffle in AIOStreams) |
 //! | `FILMFEST_MAX_SEED_RECORDS` | (unset = all) | Dev/testing: process only the first N seed records |
@@ -39,6 +40,10 @@ pub struct Config {
     pub tmdb_api_key: String,
     pub port: u16,
     pub host: String,
+    /// The external base URL (where the addon is reachable, e.g. behind a
+    /// reverse proxy). Used to build the install/configure URLs + the manifest
+    /// logo. `None` → fall back to `http://{host}:{port}` (direct access).
+    pub base_url: Option<String>,
     pub data_dir: PathBuf,
     /// Catalog items per page (the SQL `LIMIT` in the catalog query). Raise it
     /// to fit a whole festival on one page (e.g. for a full-catalog shuffle in
@@ -89,6 +94,7 @@ impl Config {
 
         let port = parse_u16(look, "FILMFEST_PORT", 7000)?;
         let host = look("FILMFEST_HOST").unwrap_or_else(|| "0.0.0.0".into());
+        let base_url = parse_opt_string(look, "FILMFEST_BASE_URL");
         let data_dir =
             PathBuf::from(look("FILMFEST_DATA_DIR").unwrap_or_else(|| "filmfest-data/".into()));
         let catalog_page_size = parse_i64(
@@ -112,6 +118,7 @@ impl Config {
             tmdb_api_key,
             port,
             host,
+            base_url,
             data_dir,
             catalog_page_size,
             max_seed_records,
@@ -138,6 +145,7 @@ impl Default for Config {
             tmdb_api_key: "k".into(),
             port: 0,
             host: "0.0.0.0".into(),
+            base_url: None,
             data_dir: PathBuf::from("filmfest-data/"),
             catalog_page_size: crate::web::catalog::PAGE_SIZE,
             max_seed_records: None,
@@ -307,6 +315,26 @@ mod tests {
         .unwrap();
         assert_eq!(c.port, 8080);
         assert_eq!(c.host, "0.0.0.0");
+    }
+
+    #[test]
+    fn base_url_parse() {
+        // Unset → None (the helper falls back to http://{host}:{port}).
+        let c = cfg(&[("TMDB_API_KEY", "k")]).unwrap();
+        assert_eq!(c.base_url, None);
+        // Set → Some (a full external URL, including a path prefix).
+        let c = cfg(&[
+            ("TMDB_API_KEY", "k"),
+            ("FILMFEST_BASE_URL", "https://films.example.com/filmfest"),
+        ])
+        .unwrap();
+        assert_eq!(
+            c.base_url,
+            Some("https://films.example.com/filmfest".into())
+        );
+        // Blank → None (treated as unset).
+        let c = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_BASE_URL", "  ")]).unwrap();
+        assert_eq!(c.base_url, None);
     }
 
     #[test]

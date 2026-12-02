@@ -87,6 +87,15 @@ pub enum WriteJob {
         id: i64,
         reply: oneshot::Sender<Result<u64, String>>,
     },
+    /// Save a user config (create or update-in-place). `token` is `None` for a
+    /// create (the writer generates a short token) or `Some` to update that
+    /// token **in place** (stable token → stable install URL). Replies the
+    /// token.
+    SaveUserConfig {
+        token: Option<String>,
+        config_json: String,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -245,6 +254,13 @@ async fn handle_job(
         }
         WriteJob::DeleteMovie { id, reply } => {
             let _ = reply.send(delete_movie(pool, id).await);
+        }
+        WriteJob::SaveUserConfig {
+            token,
+            config_json,
+            reply,
+        } => {
+            let _ = reply.send(save_user_config(pool, token, &config_json).await);
         }
         // Upserts are batched in the writer loop (`spawn`), never routed here.
         WriteJob::UpsertMovie { .. } => unreachable!("upserts are batched in spawn"),
@@ -427,6 +443,57 @@ async fn delete_movie(pool: &SqlitePool, id: i64) -> Result<u64, String> {
     Ok(res.rows_affected())
 }
 
+/// Create or update-in-place a `user_configs` row. `token` is `None` for a
+/// create (generates a short token) or `Some` for an in-place update (an upsert,
+/// so a missing token is created). Returns the token.
+async fn save_user_config(
+    pool: &SqlitePool,
+    token: Option<String>,
+    config_json: &str,
+) -> Result<String, String> {
+    let now = now_utc_str();
+    match token {
+        Some(t) => {
+            sqlx::query(
+                "INSERT INTO user_configs (token, config_json, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?3) \
+                 ON CONFLICT(token) DO UPDATE SET config_json = excluded.config_json, updated_at = ?3",
+            )
+            .bind(&t)
+            .bind(config_json)
+            .bind(&now)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(t)
+        }
+        None => {
+            let t = new_config_token();
+            sqlx::query(
+                "INSERT INTO user_configs (token, config_json, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?3)",
+            )
+            .bind(&t)
+            .bind(config_json)
+            .bind(&now)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(t)
+        }
+    }
+}
+
+/// A short random URL-safe config token (~12 chars). 12 chars from a 64-char
+/// alphabet is ~72 bits — collision-free in practice for a self-hosted
+/// instance. URL-safe (no `+`, `/`, `=`) so it sits cleanly in a path segment.
+fn new_config_token() -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    (0..12)
+        .map(|_| ALPHABET[rand::random_range(0..ALPHABET.len())] as char)
+        .collect()
+}
+
 /// Apply one movie to an **open** transaction (no begin/commit): upsert the
 /// `tmdb_movies` row (content + `updated_at = now`, `updated_by`), then replace
 /// its `tmdb_releases` via delete-then-insert (handles rows added *and* removed
@@ -446,11 +513,11 @@ async fn upsert_movie_tx(
             id, title, original_title, original_language, movie_status, release_date,
             runtime, video, imdb_id, vote_average, vote_count, popularity, overview,
             tagline, genres, production_companies, production_countries, spoken_languages,
-            budget, revenue, homepage, poster_path, backdrop_path, details_json,
+            budget, revenue, homepage, poster_path, backdrop_path,
             updated_at, updated_by
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26
+            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25
          )
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title, original_title = excluded.original_title,
@@ -465,7 +532,7 @@ async fn upsert_movie_tx(
             spoken_languages = excluded.spoken_languages, budget = excluded.budget,
             revenue = excluded.revenue, homepage = excluded.homepage,
             poster_path = excluded.poster_path, backdrop_path = excluded.backdrop_path,
-            details_json = excluded.details_json, updated_at = excluded.updated_at,
+            updated_at = excluded.updated_at,
             updated_by = excluded.updated_by",
     )
     .bind(m.id)
@@ -491,7 +558,6 @@ async fn upsert_movie_tx(
     .bind(&m.homepage)
     .bind(&m.poster_path)
     .bind(&m.backdrop_path)
-    .bind(&m.details_json)
     .bind(&now)
     .bind(updated_by)
     .execute(&mut **tx)
