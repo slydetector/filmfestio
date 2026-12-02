@@ -56,6 +56,19 @@ the IMDb id carried in the meta's `ids` object for cross-linking.*
 
 ## Decisions
 
+- 2026-11-19: **M4 (MVP) surface** — **4 hardcoded festival catalogs**
+  (Cannes, TIFF, Berlinale, Sundance) on a **static manifest**: no per-user
+  config prefix, no dynamic manifest, no configure page, no festival search
+  endpoint — a fixed shelf set. **No `meta`, no `stream`, no
+  `recent-premieres`.** Each catalog slices by **year** (the `genre` extra's
+  options = the festival's years — the tmdb-addon "year catalog" pattern) and
+  **genre** (the `search` extra; the route matches the movie's `genres`
+  column); the two combine. The catalog route filters `tmdb_releases`
+  (`type=1`, `note` substring = the festival's curated search string), then
+  year (`release_date`) / genre, and returns the metas. **Supersedes** the
+  earlier per-user add/remove + config-prefix + dynamic-manifest direction (kept
+  as a post-MVP enhancement). AIOStreams "Collections" (Jellyfin BoxSets) remain
+  out of scope.
 - 2026-11-16: **Architecture** — single Rust daemon (`filmfestd`):
   maintains the TMDB mirror (bootstrap + daily CDC), serves a web UI, and
   is the AIOStreams addon on one port. Supersedes the "TypeScript +
@@ -85,8 +98,10 @@ the IMDb id carried in the meta's `ids` object for cross-linking.*
    Sundance, smaller national ones?) Scope drives curation effort. The Film
    Circulation dataset covers 161 festivals; Letterboxd's `filmfestival`
    account covers the big ones (Sundance, SXSW, Venice, Sydney, …).
-2. ~~**Streams: yes or no?**~~ — **Decided 2026-11-16**: catalog + meta
-   only, no `stream` resource in v1.
+2. ~~**Streams: yes or no?**~~ — **Decided 2026-11-16**: `catalog` required,
+   `meta` optional, no `stream` resource in v1. The point is the festival shelf
+   (a catalog a user can browse and watch); the detail view can be the normal
+   TMDB one from the default meta addon.
 3. ~~**Where to host.**~~ — **Decided 2026-11-16**: single daemon
    container, sibling service on the AIOStreams Docker network (port 7000).
    Public hosting stays an option (terminating TLS proxy in front).

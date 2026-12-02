@@ -6,6 +6,7 @@
 //! | `FILMFEST_PORT`     | `7000`        | HTTP bind port                   |
 //! | `FILMFEST_HOST`     | `0.0.0.0`     | HTTP bind host                   |
 //! | `FILMFEST_DATA_DIR` | `filmfest-data/` | Data dir (SQLite db lives here)|
+//! | `FILMFEST_CATALOG_PAGE_SIZE` | `40`  | Catalog items per page (the SQL `LIMIT`); raise it to fit a whole festival on one page (e.g. for a full-catalog shuffle in AIOStreams) |
 //! | `FILMFEST_MAX_SEED_RECORDS` | (unset = all) | Dev/testing: process only the first N seed records |
 //! | `FILMFEST_TMDB_RPS_LIMIT`   | `38`          | TMDB request-per-second cap (the single shared limiter) |
 //! | `FILMFEST_TMDB_WORKERS`     | `24`          | Concurrent in-flight TMDB fetches in the crawl pool |
@@ -39,6 +40,10 @@ pub struct Config {
     pub port: u16,
     pub host: String,
     pub data_dir: PathBuf,
+    /// Catalog items per page (the SQL `LIMIT` in the catalog query). Raise it
+    /// to fit a whole festival on one page (e.g. for a full-catalog shuffle in
+    /// AIOStreams, which shuffles per page).
+    pub catalog_page_size: i64,
     /// `None` = whole seed file. `Some(n)` = first n records only
     /// (dev/testing — the real seed is 1.3M lines).
     pub max_seed_records: Option<u64>,
@@ -86,6 +91,11 @@ impl Config {
         let host = look("FILMFEST_HOST").unwrap_or_else(|| "0.0.0.0".into());
         let data_dir =
             PathBuf::from(look("FILMFEST_DATA_DIR").unwrap_or_else(|| "filmfest-data/".into()));
+        let catalog_page_size = parse_i64(
+            look,
+            "FILMFEST_CATALOG_PAGE_SIZE",
+            crate::web::catalog::PAGE_SIZE,
+        )?;
         let max_seed_records = parse_opt_u64(look, "FILMFEST_MAX_SEED_RECORDS")?;
         let tmdb_rps_limit = parse_f64(look, "FILMFEST_TMDB_RPS_LIMIT", 38.0)?;
         let tmdb_workers = parse_usize(look, "FILMFEST_TMDB_WORKERS", 24)?;
@@ -103,6 +113,7 @@ impl Config {
             port,
             host,
             data_dir,
+            catalog_page_size,
             max_seed_records,
             tmdb_rps_limit,
             tmdb_workers,
@@ -128,6 +139,7 @@ impl Default for Config {
             port: 0,
             host: "0.0.0.0".into(),
             data_dir: PathBuf::from("filmfest-data/"),
+            catalog_page_size: crate::web::catalog::PAGE_SIZE,
             max_seed_records: None,
             tmdb_rps_limit: 100.0,
             tmdb_workers: 4,
@@ -221,6 +233,24 @@ fn parse_u64(look: &Lookup, key: &str, default: u64) -> Result<u64, String> {
         .map_err(|_| format!("{key} must be a positive integer, got `{v}`"))
 }
 
+/// A positive integer (>= 1) — e.g. the catalog page size.
+fn parse_i64(look: &Lookup, key: &str, default: i64) -> Result<i64, String> {
+    let Some(v) = look(key) else {
+        return Ok(default);
+    };
+    if v.trim().is_empty() {
+        return Ok(default);
+    }
+    let n: i64 = v
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| format!("{key} must be an integer, got `{v}`"))?;
+    if n < 1 {
+        return Err(format!("{key} must be >= 1, got `{n}`"));
+    }
+    Ok(n)
+}
+
 /// A human-friendly duration (`30m`, `2h30m`, `90s`, …) in `0 ≤ d < 24h`.
 fn parse_duration(look: &Lookup, key: &str, default_secs: u64) -> Result<Duration, String> {
     let default = Duration::from_secs(default_secs);
@@ -309,6 +339,32 @@ mod tests {
     fn bad_port_fails() {
         let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_PORT", "nope")]).unwrap_err();
         assert!(e.contains("FILMFEST_PORT"), "{e}");
+    }
+
+    #[test]
+    fn catalog_page_size_default_and_override() {
+        let c = cfg(&[("TMDB_API_KEY", "k")]).unwrap();
+        assert_eq!(c.catalog_page_size, 40);
+        let c = cfg(&[
+            ("TMDB_API_KEY", "k"),
+            ("FILMFEST_CATALOG_PAGE_SIZE", "5000"),
+        ])
+        .unwrap();
+        assert_eq!(c.catalog_page_size, 5000);
+    }
+
+    #[test]
+    fn bad_catalog_page_size_fails() {
+        // Zero is rejected (a 0-item page is useless).
+        let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_CATALOG_PAGE_SIZE", "0")]).unwrap_err();
+        assert!(e.contains("FILMFEST_CATALOG_PAGE_SIZE"), "{e}");
+        // Non-integer is rejected.
+        let e = cfg(&[
+            ("TMDB_API_KEY", "k"),
+            ("FILMFEST_CATALOG_PAGE_SIZE", "many"),
+        ])
+        .unwrap_err();
+        assert!(e.contains("FILMFEST_CATALOG_PAGE_SIZE"), "{e}");
     }
 
     #[test]

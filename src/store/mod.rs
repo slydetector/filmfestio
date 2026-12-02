@@ -274,6 +274,7 @@ mod tests {
             port: 0,
             host: "0.0.0.0".into(),
             data_dir: dir.to_path_buf(),
+            catalog_page_size: crate::web::catalog::PAGE_SIZE,
             max_seed_records: None,
             tmdb_rps_limit: 38.0,
             tmdb_workers: 24,

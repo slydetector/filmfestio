@@ -72,6 +72,8 @@ cache-up: ## Start the Valkey response-cache sidecar (docker, host cache dir)
 		--user $(CACHE_USER) \
 		-p $(CACHE_PORT):6379 \
 		-v "$(CACHE_DIR):/data" \
+		--label service.name=$(CACHE_NAME) \
+	    --log-opt labels=service.name \
 		$(CACHE_IMG) \
 		--appendonly yes \
 		--loglevel $(CACHE_LOGLEVEL) \

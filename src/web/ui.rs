@@ -2,15 +2,20 @@
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::header;
 use axum::response::{Html, IntoResponse};
 use serde_json::{Value, json};
 
 use super::AppState;
+use super::catalog;
 
-pub const ADDON_ID: &str = "community.filmfest";
+pub const ADDON_ID: &str = catalog::ADDON_ID;
 
 /// AIOStreams addon manifest (served at `/manifest.json`; the UI owns `/`).
+/// The four festival catalogs, each with its premiere-year `genre` options.
 pub async fn manifest(State(state): State<AppState>) -> Json<Value> {
+    let pool = state.daemon.store().pool();
+    let catalogs = catalog::manifest_catalogs(&pool, state.cfg.catalog_page_size).await;
     Json(json!({
         "id": ADDON_ID,
         "version": env!("CARGO_PKG_VERSION"),
@@ -27,17 +32,23 @@ pub async fn manifest(State(state): State<AppState>) -> Json<Value> {
             }
         ],
         "types": ["movie"],
-        "catalogs": [
-            {
-                "type": "movie",
-                "id": format!("{ADDON_ID}.festival"),
-                "name": "Film Festivals"
-            }
-        ]
+        "idPrefixes": ["tmdb:"],
+        "catalogs": catalogs
     }))
 }
 
 /// The embedded dashboard (polled live from this daemon).
 pub async fn index() -> impl IntoResponse {
     Html(include_str!("../../assets/index.html"))
+}
+
+/// The addon logo (an embedded PNG, served at `/logo.png`).
+pub async fn logo() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("image/png"),
+        )],
+        include_bytes!("../../assets/logo.png"),
+    )
 }

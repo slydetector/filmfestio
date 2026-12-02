@@ -1,6 +1,7 @@
 //! HTTP layer (axum): addon manifest, health, status API, actions, UI.
 
 pub mod api;
+pub mod catalog;
 pub mod ui;
 
 use std::sync::{Arc, Mutex};
@@ -58,6 +59,8 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(ui::index))
         .route("/manifest.json", get(ui::manifest))
+        .route("/logo.png", get(ui::logo))
+        .route("/catalog/movie/{*path}", get(catalog::catalog))
         .route("/healthz", get(api::healthz))
         .route("/api/status", get(api::status))
         .route("/api/runs", get(api::runs))

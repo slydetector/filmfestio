@@ -278,6 +278,29 @@ async fn ui_index_and_manifest() {
     assert_eq!(v["types"][0], "movie");
 }
 
+/// `/logo.png` serves the embedded logo (200, `image/png`, non-empty).
+#[tokio::test]
+async fn logo_serves_png() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path(), "http://127.0.0.1:1/p/exports/".into()).await;
+    let res = router(app.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/logo.png")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["content-type"], "image/png");
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(body.len() > 100, "logo png is non-trivial");
+    assert!(body.starts_with(b"\x89PNG"), "body is a PNG");
+}
+
 // ── start-crawl orchestration ──────────────────────────────────────
 
 const CRAWL_FIXTURE: &str = include_str!("fixtures/minotaur_848700.json");
