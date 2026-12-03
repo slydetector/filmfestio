@@ -271,7 +271,7 @@ async fn handle_job(
 /// DELETE + streamed insert under ONE held transaction. Batches arrive
 /// over `batches` (the seed pipeline); end-of-stream (sender dropped)
 /// commits. Rollback on any mid-stream error leaves the table exactly as
-/// it was. `max` (FILMFEST_MAX_SEED_RECORDS) stops inserting after N rows
+/// it was. `max` (FILMFESTIO_MAX_SEED_RECORDS) stops inserting after N rows
 /// while keeping the channel drained.
 async fn load_seed_stream(
     pool: &SqlitePool,

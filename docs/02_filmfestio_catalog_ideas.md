@@ -86,7 +86,7 @@ the IMDb id carried in the meta's `ids` object for cross-linking.*
   earlier per-user add/remove + config-prefix + dynamic-manifest direction (kept
   as a post-MVP enhancement). AIOStreams "Collections" (Jellyfin BoxSets) remain
   out of scope.
-- 2026-11-16: **Architecture** — single Rust daemon (`filmfestd`):
+- 2026-11-16: **Architecture** — single Rust daemon (`filmfestio`):
   maintains the TMDB mirror (bootstrap + daily CDC), serves a web UI, and
   is the AIOStreams addon on one port. Supersedes the "TypeScript +
   curated JSON dataset" direction below. See
@@ -113,7 +113,7 @@ the IMDb id carried in the meta's `ids` object for cross-linking.*
 1. **Data source** — researched (see above + `docs/03_data_sources.md`).
    Remaining sub-question: **which festivals?** (TIFF, Berlinale, Cannes,
    Sundance, smaller national ones?) Scope drives curation effort. The Film
-   Circulation dataset covers 161 festivals; Letterboxd's `filmfestival`
+   Circulation dataset covers 161 festivals; Letterboxd's `filmfestioival`
    account covers the big ones (Sundance, SXSW, Venice, Sydney, …).
 2. ~~**Streams: yes or no?**~~ — **Decided 2026-11-16**: `catalog` required,
    `meta` optional, no `stream` resource in v1. The point is the festival shelf

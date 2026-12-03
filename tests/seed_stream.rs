@@ -6,11 +6,11 @@
 mod common;
 
 use common::{Stub, gz_bytes, resp, truncated};
-use filmfest::config::Config;
-use filmfest::seed::acquire::DownloadOpts;
-use filmfest::seed::dates::plan_dates;
-use filmfest::seed::stream::{self, IngestReport, SeedStreamError, record_failure};
-use filmfest::store::Store;
+use filmfestio::config::Config;
+use filmfestio::seed::acquire::DownloadOpts;
+use filmfestio::seed::dates::plan_dates;
+use filmfestio::seed::stream::{self, IngestReport, SeedStreamError, record_failure};
+use filmfestio::store::Store;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use tokio_util::sync::CancellationToken;

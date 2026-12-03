@@ -6,7 +6,7 @@
 mod common;
 
 use common::{Stub, resp, resp_headers};
-use filmfest::tmdb::{self, TmdbClient, TmdbError};
+use filmfestio::tmdb::{self, TmdbClient, TmdbError};
 use std::time::Duration;
 
 /// The real 2026-11-15 response for Minotaur (848700), with

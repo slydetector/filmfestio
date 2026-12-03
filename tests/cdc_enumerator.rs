@@ -5,10 +5,10 @@
 mod common;
 
 use common::{Stub, resp};
-use filmfest::cdc::{EnumError, EnumOpts, enumerate, read_processed_through};
-use filmfest::config::Config;
-use filmfest::store::Store;
-use filmfest::tmdb::{TmdbClient, TmdbError};
+use filmfestio::cdc::{EnumError, EnumOpts, enumerate, read_processed_through};
+use filmfestio::config::Config;
+use filmfestio::store::Store;
+use filmfestio::tmdb::{TmdbClient, TmdbError};
 
 /// The exact path the client requests for one day/page (query order is
 /// preserved by reqwest). Key is always `k` in these tests.

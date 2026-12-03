@@ -595,10 +595,10 @@ e.g. `https://www.imdb.com/event/ev0019538/2022/1` (Venice Shorts 2022).
 - No official public API. The community-standard workaround is the **list JSON
   endpoint**: `https://letterboxd.com/{user}/list/{slug}/json/` — returns list
   items (film, slug, year, poster, section, custom fields) as JSON.
-- **The `filmfestival` account** maintains per-festival, per-year lineup lists
+- **The `filmfestioival` account** maintains per-festival, per-year lineup lists
   that match our shape closely: e.g.
-  - https://letterboxd.com/filmfestival/list/sundance-2026/ (97 films)
-  - https://letterboxd.com/filmfestival/list/2026-sxsw-film-festival/ (184 films)
+  - https://letterboxd.com/filmfestioival/list/sundance-2026/ (97 films)
+  - https://letterboxd.com/filmfestioival/list/2026-sxsw-film-festival/ (184 films)
   - Venice 2026 lineup, Sydney 2024 full programme (147 films), etc.
   - Lists use **sections** (competition / shorts / docs / …) → maps to
     feature/short. Letterboxd also tags films with a "Short film" genre.

@@ -58,7 +58,7 @@ per-movie diff):
 ┌──────────────────────────────────────────────────────────────────────┐
 │ daemon CDC run (one pipeline at a time; exclusive flock)             │
 │                                                                      │
-│  1. LOCK      flock(data/filmfest.db.lock) — exclusive               │
+│  1. LOCK      flock(data/filmfestio.db.lock) — exclusive               │
 │  2. ENUM      for each day D in (cursor, today], oldest first:       │
 │               page /3/movie/changes?start_date=D&end_date=D          │
 │               → deduped id list for D                                │
@@ -88,7 +88,7 @@ new *job source* (the changes stream) feeding the same fetch→write pipeline.
   oldest first (`start_date=end_date=D`). One 1-day window is ~10k ids / ~100
   pages — small, bounded, and far under any cap. "Yesterday" (the last complete
   UTC day) is whole the instant UTC midnight passes, so the run only needs to
-  fire after 00:00 UTC (default `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY=30m` →
+  fire after 00:00 UTC (default `FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY=30m` →
   00:30 UTC); today's changes land the next day (a 1-day lag, by design). The
   list endpoint's day is the UTC calendar day (verified live, §2).
 - **Idempotency / overlap**: upserts and deletions are idempotent, so
@@ -136,8 +136,8 @@ Logged per run in `tmdb_runs` (count + sample ids). No export, no seed-diff.
 ## 8. Rate, concurrency, failures
 
 - Shares the crawl's TMDB client + token bucket (the crawl and CDC are
-  single-flight, so they never contend) — paces at `FILMFEST_TMDB_RPS_LIMIT`
-  (38 rps default) and `FILMFEST_TMDB_WORKERS` (24 default). ~10k requests
+  single-flight, so they never contend) — paces at `FILMFESTIO_TMDB_RPS_LIMIT`
+  (38 rps default) and `FILMFESTIO_TMDB_WORKERS` (24 default). ~10k requests
   finish in ~4 min at 38 rps.
 - Retry policy identical to Phase 1: exponential backoff + jitter,
   `--retries` default 5, dead-letter to `tmdb_fetch_failures` (retried by
@@ -150,7 +150,7 @@ Logged per run in `tmdb_runs` (count + sample ids). No export, no seed-diff.
   (`tmdb_movies` upsert + `tmdb_releases` delete-then-insert +
   `tmdb_fetch_failures` maintenance), one commit per id. `updated_by='cdc'`
   on CDC-upserted rows. No schema change to `tmdb_movies`/`tmdb_releases`.
-- **Process lock**: exclusive `flock` on `data/filmfest.db.lock` for the
+- **Process lock**: exclusive `flock` on `data/filmfestio.db.lock` for the
   whole run (same as Phase 1) — `cdc` and `crawl`/`seed` never write
   concurrently.
 - **Run audit**: the shared `tmdb_runs` table (`06_daemon_architecture.md`
@@ -161,7 +161,7 @@ Logged per run in `tmdb_runs` (count + sample ids). No export, no seed-diff.
 ## 10. Triggering & observability
 
 - **Automatic**: the daemon scheduler fires daily at (next UTC midnight) +
-  `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` (default `30m` → 00:30 UTC). The
+  `FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY` (default `30m` → 00:30 UTC). The
   per-day loop (§5) *is* the catch-up — missed days
   widen the window at the next fire. No external cron; running more often is
   safe (idempotent).
@@ -210,10 +210,10 @@ Logged per run in `tmdb_runs` (count + sample ids). No export, no seed-diff.
 
 | Env | Default | Meaning |
 | --- | --- | --- |
-| `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` | `30m` | Duration after UTC midnight to fire the run (human-friendly: `30m`, `2h30m`, …; must be `0 ≤ d < 24h`). `30m` → 00:30 UTC. |
+| `FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY` | `30m` | Duration after UTC midnight to fire the run (human-friendly: `30m`, `2h30m`, …; must be `0 ≤ d < 24h`). `30m` → 00:30 UTC. |
 
 The scheduler is always on. Rate + concurrency are inherited from the crawl
-(`FILMFEST_TMDB_RPS_LIMIT` / `FILMFEST_TMDB_WORKERS`). Before a crawl sets the
+(`FILMFESTIO_TMDB_RPS_LIMIT` / `FILMFESTIO_TMDB_WORKERS`). Before a crawl sets the
 cursor a fire is a `NoCursor` no-op; after, it keeps the catalog current.
 
 ## 15. Open decisions (deferred)

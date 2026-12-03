@@ -7,7 +7,7 @@ this doc is how they live inside the daemon.
 
 ## 1. What the daemon is
 
-A long-running service (`filmfestd`) that:
+A long-running service (`filmfestio`) that:
 
 1. **Builds** the TMDB mirror (Phase 1 bootstrap, one-off, ~8 h first run).
 2. **Keeps it current** (Phase 2 CDC, daily at 08:30 UTC, built-in scheduler).
@@ -24,7 +24,7 @@ scheduler daemon, no cron, no second service.
 Single `tokio` multi-thread runtime. Long-lived tasks:
 
 ```
-filmfestd
+filmfestio
 ├── web server          axum, all routes (addon + / + /api), static UI embedded
 │
 ├── scheduler           the brain: state machine, triggers runs
@@ -59,7 +59,7 @@ Rules that make this safe:
 - **No in-memory cache of corpus data.** SQLite is the only source of truth;
   the process is stateless beyond the DB. Restart = re-derive everything
   from `app_state` (P1 §10 resumability, unchanged).
-- **Process lock**: `flock` on `data/filmfest.db.lock` held for the daemon's
+- **Process lock**: `flock` on `data/filmfestio.db.lock` held for the daemon's
   whole life — now protecting against *external* tools (sqlite3 CLI, a
   future ops CLI), since intra-process contention is gone.
 - **Graceful shutdown**: SIGTERM/SIGINT → scheduler stops triggering →
@@ -138,7 +138,7 @@ endpoints for detail views):
 | `GET /api/movies?q=&id=&limit=` | search/inspect |
 | `GET /api/movies/{id}/releases` | release rows for one movie |
 | `GET /api/log?lines=` | ring buffer tail |
-| `POST /api/actions/{name}` | the 7 actions above; single operator, `Authorization: Bearer $FILMFEST_API_TOKEN` required only if the token is set |
+| `POST /api/actions/{name}` | the 7 actions above; single operator, `Authorization: Bearer $FILMFESTIO_API_TOKEN` required only if the token is set |
 
 ## 5. AIOStreams addon surface (same port)
 
@@ -156,7 +156,7 @@ config is server-side; this keeps the install URL stable and credential-free):
 
 ```json
 {
-  "id": "community.filmfest",
+  "id": "filmfestio",
   "version": "0.1.0",
   "name": "Film Festivals",
   "description": "Festival programs and metadata from a locally maintained TMDB mirror.",
@@ -229,14 +229,14 @@ the service, not each client.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `TMDB_API_KEY` | — (required) | v3 API key (Bearer) |
-| `FILMFEST_DATA_DIR` | `filmfest-data/` | DB + lock + export cache |
-| `FILMFEST_PORT` / `FILMFEST_HOST` | `7000` / `0.0.0.0` | single listener |
-| `FILMFEST_TMDB_RPS_LIMIT` | `38` | bootstrap rps (bucket) |
-| `FILMFEST_TMDB_WORKERS` | `24` | fetch workers (shared by the CDC) |
-| `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` | `30m` | post-midnight UTC delay for the always-on daily CDC fire |
-| `FILMFEST_API_TOKEN` | — (optional) | gates `POST /api/actions` |
-| `FILMFEST_FESTIVALS` | built-in | name-variant table path/inline for the `festivals` catalog |
-| `RUST_LOG` | `debug` | the **only** logging variable — tracing level (set `info` to quiet it). There is no `FILMFEST_LOG_LEVEL`; logging config lives entirely in `RUST_LOG` |
+| `FILMFESTIO_DATA_DIR` | `filmfestio-data/` | DB + lock + export cache |
+| `FILMFESTIO_PORT` / `FILMFESTIO_HOST` | `7000` / `0.0.0.0` | single listener |
+| `FILMFESTIO_TMDB_RPS_LIMIT` | `38` | bootstrap rps (bucket) |
+| `FILMFESTIO_TMDB_WORKERS` | `24` | fetch workers (shared by the CDC) |
+| `FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY` | `30m` | post-midnight UTC delay for the always-on daily CDC fire |
+| `FILMFESTIO_API_TOKEN` | — (optional) | gates `POST /api/actions` |
+| `FILMFESTIO_FESTIVALS` | built-in | name-variant table path/inline for the `festivals` catalog |
+| `RUST_LOG` | `debug` | the **only** logging variable — tracing level (set `info` to quiet it). There is no `FILMFESTIO_LOG_LEVEL`; logging config lives entirely in `RUST_LOG` |
 
 Logging is configured exclusively through `RUST_LOG` (standard
 `tracing`/`tracing-subscriber` convention). No project-specific log-level
@@ -248,27 +248,27 @@ Single container (or bare binary); one exposed port.
 
 ```yaml
 services:
-  filmfest:
-    build: .            # rust:slim multi-stage, binary filmfestd
+  filmfestio:
+    build: .            # rust:slim multi-stage, binary filmfestio
     init: true
     restart: unless-stopped
     ports: ["7000:7000"]
-    volumes: ["filmfest-data:/data"]
+    volumes: ["filmfestio-data:/data"]
     environment:
       TMDB_API_KEY: ${TMDB_API_KEY}
-      FILMFEST_DATA_DIR: /data
+      FILMFESTIO_DATA_DIR: /data
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:7000/healthz"]
 ```
 
-- AIOStreams on the same Docker network: add `http://filmfest:7000/manifest.json`.
+- AIOStreams on the same Docker network: add `http://filmfestio:7000/manifest.json`.
   Browser-based Stremio needs the addon on HTTPS (reverse proxy / cloudflared)
   — the daemon doesn't do TLS itself; a terminating proxy is the unit of
   deployment.
 - `/healthz`: 200 with `{ "state": …, "processed_through": …, "db": "ok" }` — the
   container healthcheck and the ops smoke test.
 - The daemon is the *only* process that writes the DB; the container image
-  can ship a read-only `filmfest-cli` (status/failures/dump) for operators
+  can ship a read-only `filmfestio-cli` (status/failures/dump) for operators
   who like terminals, reading via the same read-only path (and refusing if
   the daemon holds the lock in write mode… it holds flock — CLI opens
   read-only and proceeds; SQLite allows concurrent RO + WAL reader).
@@ -349,8 +349,8 @@ names/status are re-verified on crates.io if anything looks off.
 
 | P1/P2 doc | In the daemon |
 | --- | --- |
-| `filmfest-crawl seed/crawl/status` CLI | subsystems + `POST /api/actions/*` (+ optional read-only `filmfest-cli`) |
-| external cron for CDC | built-in scheduler, `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` |
+| `filmfestio-crawl seed/crawl/status` CLI | subsystems + `POST /api/actions/*` (+ optional read-only `filmfestio-cli`) |
+| external cron for CDC | built-in scheduler, `FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY` |
 | `cdc_log` table | `tmdb_runs` table (kind = bootstrap/cdc/repair/seed) |
 | flock between our own commands | flock held by the daemon for its life (external-tool protection) |
 | 401 "abort the run" | abort + mode stays, scheduler retries next fire, UI shows the failure |

@@ -4,10 +4,10 @@ Rules for AI agents (and humans) working in this repository.
 
 ## Project
 
-**filmfest-addon** — an [AIOStreams](https://aiostreams.org)/Stremio addon
+**filmfestio-addon** — an [AIOStreams](https://aiostreams.org)/Stremio addon
 providing a catalog of film festival films. The user self-hosts AIOStreams.
 
-**Implementation**: a single Rust daemon (`filmfestd`) that maintains a
+**Implementation**: a single Rust daemon (`filmfestio`) that maintains a
 TMDB mirror (SQLite), serves a web UI for monitoring the scrape/upkeep,
 and *is* the AIOStreams addon on the same port. The user self-hosts
 AIOStreams.
@@ -62,7 +62,7 @@ AGENTS.md      This file
 
 ### Technical direction (decided 2026-11-16 — no longer tentative)
 
-- **Rust**, latest stable toolchain, edition 2024. Single binary `filmfestd`
+- **Rust**, latest stable toolchain, edition 2024. Single binary `filmfestio`
   + lib. Crates: tokio, reqwest, sqlx (sqlite, bundled), axum, serde, jiff,
   clap, thiserror, tracing(+subscriber), governor, flock — the full
   table is in `docs/06_daemon_architecture.md` §8.
@@ -144,7 +144,7 @@ AGENTS.md      This file
   number.
 - Keep files scannable: tables for protocol fields, code blocks for examples.
 - Link between docs where one references the other.
-- `docs/02_filmfest_catalog_ideas.md` is the living analysis of open
+- `docs/02_filmfestio_catalog_ideas.md` is the living analysis of open
   questions — close questions out there as they are answered (move answered
   items to a "Decisions" section with the date decided).
 
@@ -160,7 +160,7 @@ AGENTS.md      This file
 - Local docs (creation order):
   `docs/00_aiostreams_addon_architecture.md` (protocol research),
   `docs/01_addon_sdk.md` (SDK research),
-  `docs/02_filmfest_catalog_ideas.md` (open questions + decisions),
+  `docs/02_filmfestio_catalog_ideas.md` (open questions + decisions),
   `docs/03_data_sources.md` (data source research),
   `docs/04_phase1_bootstrap_design.md`,
   `docs/05_phase2_cdc_design.md`,

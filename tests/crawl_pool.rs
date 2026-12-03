@@ -9,10 +9,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{Stub, resp, resp_headers};
-use filmfest::config::Config;
-use filmfest::crawl::pool::{self, CrawlProgress, PoolConfig};
-use filmfest::store::Store;
-use filmfest::tmdb::TmdbClient;
+use filmfestio::config::Config;
+use filmfestio::crawl::pool::{self, CrawlProgress, PoolConfig};
+use filmfestio::store::Store;
+use filmfestio::tmdb::TmdbClient;
 use tokio_util::sync::CancellationToken;
 
 /// Minotaur response (94 type-1 rows) — the 200 fixture. Its body id is 848700,

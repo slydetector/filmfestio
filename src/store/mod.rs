@@ -54,7 +54,7 @@ const POOL_MAX: u32 = 8;
 pub struct Store {
     data_dir: PathBuf,
     pool: SqlitePool,
-    /// `FILMFEST_MAX_SEED_RECORDS` cap, applied by the writer on each seed
+    /// `FILMFESTIO_MAX_SEED_RECORDS` cap, applied by the writer on each seed
     /// load (None = no cap). The seed pipeline also stops pulling once hit.
     max_seed_records: Option<u64>,
     /// Held for the process lifetime; dropping it (or exiting) releases
@@ -82,11 +82,11 @@ impl Store {
     /// Init sequence: lock → pool → migrations → schema gate → writer.
     pub async fn init(cfg: &Config, max_seed_records: Option<u64>) -> Result<Self, StoreError> {
         fs::create_dir_all(&cfg.data_dir).map_err(|e| StoreError::Open(e.to_string()))?;
-        let db_path = cfg.data_dir.join("filmfest.db");
+        let db_path = cfg.data_dir.join("filmfestio.db");
 
         // 1. Non-blocking flock on the data-dir lock file (sync call, once
         // at boot — microseconds).
-        let lock_path = cfg.data_dir.join("filmfest.db.lock");
+        let lock_path = cfg.data_dir.join("filmfestio.db.lock");
         let lock = File::options()
             .create(true)
             .write(true)
@@ -185,7 +185,7 @@ impl Store {
         })
     }
 
-    /// The `FILMFEST_MAX_SEED_RECORDS` cap (None = no cap).
+    /// The `FILMFESTIO_MAX_SEED_RECORDS` cap (None = no cap).
     pub fn max_seed_records(&self) -> Option<u64> {
         self.max_seed_records
     }

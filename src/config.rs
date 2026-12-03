@@ -3,29 +3,29 @@
 //! | Var                 | Default       | Meaning                          |
 //! |---------------------|---------------|----------------------------------|
 //! | `TMDB_API_KEY`      | — (required)  | TMDB v3 API key                  |
-//! | `FILMFEST_PORT`     | `7000`        | HTTP bind port                   |
-//! | `FILMFEST_HOST`     | `0.0.0.0`     | HTTP bind host                   |
-//! | `FILMFEST_BASE_URL`  | (unset = `http://{host}:{port}`) | The external base URL (behind a reverse proxy); used for the install/configure URLs + the manifest logo |
-//! | `FILMFEST_DATA_DIR` | `filmfest-data/` | Data dir (SQLite db lives here)|
-//! | `FILMFEST_CATALOG_PAGE_SIZE` | `40`  | Catalog items per page (the SQL `LIMIT`); raise it to fit a whole festival on one page (e.g. for a full-catalog shuffle in AIOStreams) |
-//! | `FILMFEST_MAX_SEED_RECORDS` | (unset = all) | Dev/testing: process only the first N seed records |
-//! | `FILMFEST_TMDB_RPS_LIMIT`   | `38`          | TMDB request-per-second cap (the single shared limiter) |
-//! | `FILMFEST_TMDB_WORKERS`     | `24`          | Concurrent in-flight TMDB fetches in the crawl pool |
-//! | `FILMFEST_TMDB_RETRIES`     | `5`           | Retries per id for 429/5xx/network before counting it failed |
-//! | `FILMFEST_TMDB_PROGRESS_INTERVAL_SECS` | `10`  | Log-ticker interval; `0` = off |
-//! | `FILMFEST_TMDB_CRAWL_LIMIT`  | (unset = all) | Dev/testing: cap items crawled per run (overrides per-run `limit` only if that is absent) |
-//! | `FILMFEST_WRITE_BATCH`       | `100`         | Writer: max movies per SQLite transaction (deliberate buffer, committed together) |
-//! | `FILMFEST_WRITE_BATCH_IDLE_MS` | `5`         | Writer: flush a partial batch after this much idle time (so slow tails don't stall) |
-//! | `FILMFEST_TMDB_CACHE_URL`  | (unset = off) | TMDB response cache (Valkey) URL — its **presence** turns the cache on |
-//! | `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` | `30m` | Fire time: UTC midnight + this delay (`30m`, `2h30m`, …; `0 ≤ d < 24h`) |
+//! | `FILMFESTIO_PORT`     | `7000`        | HTTP bind port                   |
+//! | `FILMFESTIO_HOST`     | `0.0.0.0`     | HTTP bind host                   |
+//! | `FILMFESTIO_BASE_URL`  | (unset = `http://{host}:{port}`) | The external base URL (behind a reverse proxy); used for the install/configure URLs + the manifest logo |
+//! | `FILMFESTIO_DATA_DIR` | `filmfestio-data/` | Data dir (SQLite db lives here)|
+//! | `FILMFESTIO_CATALOG_PAGE_SIZE` | `40`  | Catalog items per page (the SQL `LIMIT`); raise it to fit a whole festival on one page (e.g. for a full-catalog shuffle in AIOStreams) |
+//! | `FILMFESTIO_MAX_SEED_RECORDS` | (unset = all) | Dev/testing: process only the first N seed records |
+//! | `FILMFESTIO_TMDB_RPS_LIMIT`   | `38`          | TMDB request-per-second cap (the single shared limiter) |
+//! | `FILMFESTIO_TMDB_WORKERS`     | `24`          | Concurrent in-flight TMDB fetches in the crawl pool |
+//! | `FILMFESTIO_TMDB_RETRIES`     | `5`           | Retries per id for 429/5xx/network before counting it failed |
+//! | `FILMFESTIO_TMDB_PROGRESS_INTERVAL_SECS` | `10`  | Log-ticker interval; `0` = off |
+//! | `FILMFESTIO_TMDB_CRAWL_LIMIT`  | (unset = all) | Dev/testing: cap items crawled per run (overrides per-run `limit` only if that is absent) |
+//! | `FILMFESTIO_WRITE_BATCH`       | `100`         | Writer: max movies per SQLite transaction (deliberate buffer, committed together) |
+//! | `FILMFESTIO_WRITE_BATCH_IDLE_MS` | `5`         | Writer: flush a partial batch after this much idle time (so slow tails don't stall) |
+//! | `FILMFESTIO_TMDB_CACHE_URL`  | (unset = off) | TMDB response cache (Valkey) URL — its **presence** turns the cache on |
+//! | `FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY` | `30m` | Fire time: UTC midnight + this delay (`30m`, `2h30m`, …; `0 ≤ d < 24h`) |
 //!
 //! The daily CDC scheduler always runs. Before a crawl sets the cursor it's a
 //! graceful no-op (`NoCursor`); after, it keeps the catalog current.
 //!
 //! The CDC re-fetches on the crawl's client + workers (single-flight with the
-//! crawl, so they share `FILMFEST_TMDB_RPS_LIMIT` and `FILMFEST_TMDB_WORKERS`).
+//! crawl, so they share `FILMFESTIO_TMDB_RPS_LIMIT` and `FILMFESTIO_TMDB_WORKERS`).
 //!
-//! Logging: `RUST_LOG` only (default `filmfest=debug`) — no project-specific variable.
+//! Logging: `RUST_LOG` only (default `filmfestio=debug`) — no project-specific variable.
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -92,27 +92,27 @@ impl Config {
             .filter(|v| !v.trim().is_empty())
             .ok_or_else(|| "TMDB_API_KEY is required (TMDB v3 API key)".to_string())?;
 
-        let port = parse_u16(look, "FILMFEST_PORT", 7000)?;
-        let host = look("FILMFEST_HOST").unwrap_or_else(|| "0.0.0.0".into());
-        let base_url = parse_opt_string(look, "FILMFEST_BASE_URL");
+        let port = parse_u16(look, "FILMFESTIO_PORT", 7000)?;
+        let host = look("FILMFESTIO_HOST").unwrap_or_else(|| "0.0.0.0".into());
+        let base_url = parse_opt_string(look, "FILMFESTIO_BASE_URL");
         let data_dir =
-            PathBuf::from(look("FILMFEST_DATA_DIR").unwrap_or_else(|| "filmfest-data/".into()));
+            PathBuf::from(look("FILMFESTIO_DATA_DIR").unwrap_or_else(|| "filmfestio-data/".into()));
         let catalog_page_size = parse_i64(
             look,
-            "FILMFEST_CATALOG_PAGE_SIZE",
+            "FILMFESTIO_CATALOG_PAGE_SIZE",
             crate::web::catalog::PAGE_SIZE,
         )?;
-        let max_seed_records = parse_opt_u64(look, "FILMFEST_MAX_SEED_RECORDS")?;
-        let tmdb_rps_limit = parse_f64(look, "FILMFEST_TMDB_RPS_LIMIT", 38.0)?;
-        let tmdb_workers = parse_usize(look, "FILMFEST_TMDB_WORKERS", 24)?;
-        let tmdb_retries = parse_u32(look, "FILMFEST_TMDB_RETRIES", 5)?;
+        let max_seed_records = parse_opt_u64(look, "FILMFESTIO_MAX_SEED_RECORDS")?;
+        let tmdb_rps_limit = parse_f64(look, "FILMFESTIO_TMDB_RPS_LIMIT", 38.0)?;
+        let tmdb_workers = parse_usize(look, "FILMFESTIO_TMDB_WORKERS", 24)?;
+        let tmdb_retries = parse_u32(look, "FILMFESTIO_TMDB_RETRIES", 5)?;
         let tmdb_progress_interval_secs =
-            parse_u64(look, "FILMFEST_TMDB_PROGRESS_INTERVAL_SECS", 10)?;
-        let tmdb_crawl_limit = parse_opt_u64(look, "FILMFEST_TMDB_CRAWL_LIMIT")?;
-        let write_batch = parse_usize(look, "FILMFEST_WRITE_BATCH", 100)?;
-        let write_batch_idle_ms = parse_u64(look, "FILMFEST_WRITE_BATCH_IDLE_MS", 5)?;
-        let tmdb_cache_url = parse_opt_string(look, "FILMFEST_TMDB_CACHE_URL");
-        let cdc_delay = parse_duration(look, "FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY", 30 * 60)?;
+            parse_u64(look, "FILMFESTIO_TMDB_PROGRESS_INTERVAL_SECS", 10)?;
+        let tmdb_crawl_limit = parse_opt_u64(look, "FILMFESTIO_TMDB_CRAWL_LIMIT")?;
+        let write_batch = parse_usize(look, "FILMFESTIO_WRITE_BATCH", 100)?;
+        let write_batch_idle_ms = parse_u64(look, "FILMFESTIO_WRITE_BATCH_IDLE_MS", 5)?;
+        let tmdb_cache_url = parse_opt_string(look, "FILMFESTIO_TMDB_CACHE_URL");
+        let cdc_delay = parse_duration(look, "FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY", 30 * 60)?;
 
         Ok(Self {
             tmdb_api_key,
@@ -146,7 +146,7 @@ impl Default for Config {
             port: 0,
             host: "0.0.0.0".into(),
             base_url: None,
-            data_dir: PathBuf::from("filmfest-data/"),
+            data_dir: PathBuf::from("filmfestio-data/"),
             catalog_page_size: crate::web::catalog::PAGE_SIZE,
             max_seed_records: None,
             tmdb_rps_limit: 100.0,
@@ -302,15 +302,15 @@ mod tests {
         let c = cfg(&[("TMDB_API_KEY", "k")]).unwrap();
         assert_eq!(c.port, 7000);
         assert_eq!(c.host, "0.0.0.0");
-        assert_eq!(c.data_dir, PathBuf::from("filmfest-data/"));
+        assert_eq!(c.data_dir, PathBuf::from("filmfestio-data/"));
     }
 
     #[test]
     fn overrides() {
         let c = cfg(&[
             ("TMDB_API_KEY", "k"),
-            ("FILMFEST_PORT", "8080"),
-            ("FILMFEST_HOST", "0.0.0.0"),
+            ("FILMFESTIO_PORT", "8080"),
+            ("FILMFESTIO_HOST", "0.0.0.0"),
         ])
         .unwrap();
         assert_eq!(c.port, 8080);
@@ -325,15 +325,18 @@ mod tests {
         // Set → Some (a full external URL, including a path prefix).
         let c = cfg(&[
             ("TMDB_API_KEY", "k"),
-            ("FILMFEST_BASE_URL", "https://films.example.com/filmfest"),
+            (
+                "FILMFESTIO_BASE_URL",
+                "https://films.example.com/filmfestio",
+            ),
         ])
         .unwrap();
         assert_eq!(
             c.base_url,
-            Some("https://films.example.com/filmfest".into())
+            Some("https://films.example.com/filmfestio".into())
         );
         // Blank → None (treated as unset).
-        let c = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_BASE_URL", "  ")]).unwrap();
+        let c = cfg(&[("TMDB_API_KEY", "k"), ("FILMFESTIO_BASE_URL", "  ")]).unwrap();
         assert_eq!(c.base_url, None);
     }
 
@@ -351,7 +354,11 @@ mod tests {
 
     #[test]
     fn max_seed_records_parse() {
-        let c = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_MAX_SEED_RECORDS", "500")]).unwrap();
+        let c = cfg(&[
+            ("TMDB_API_KEY", "k"),
+            ("FILMFESTIO_MAX_SEED_RECORDS", "500"),
+        ])
+        .unwrap();
         assert_eq!(c.max_seed_records, Some(500));
         let c = cfg(&[("TMDB_API_KEY", "k")]).unwrap();
         assert_eq!(c.max_seed_records, None);
@@ -359,14 +366,18 @@ mod tests {
 
     #[test]
     fn bad_max_seed_records_fails() {
-        let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_MAX_SEED_RECORDS", "many")]).unwrap_err();
-        assert!(e.contains("FILMFEST_MAX_SEED_RECORDS"), "{e}");
+        let e = cfg(&[
+            ("TMDB_API_KEY", "k"),
+            ("FILMFESTIO_MAX_SEED_RECORDS", "many"),
+        ])
+        .unwrap_err();
+        assert!(e.contains("FILMFESTIO_MAX_SEED_RECORDS"), "{e}");
     }
 
     #[test]
     fn bad_port_fails() {
-        let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_PORT", "nope")]).unwrap_err();
-        assert!(e.contains("FILMFEST_PORT"), "{e}");
+        let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFESTIO_PORT", "nope")]).unwrap_err();
+        assert!(e.contains("FILMFESTIO_PORT"), "{e}");
     }
 
     #[test]
@@ -375,7 +386,7 @@ mod tests {
         assert_eq!(c.catalog_page_size, 40);
         let c = cfg(&[
             ("TMDB_API_KEY", "k"),
-            ("FILMFEST_CATALOG_PAGE_SIZE", "5000"),
+            ("FILMFESTIO_CATALOG_PAGE_SIZE", "5000"),
         ])
         .unwrap();
         assert_eq!(c.catalog_page_size, 5000);
@@ -384,15 +395,15 @@ mod tests {
     #[test]
     fn bad_catalog_page_size_fails() {
         // Zero is rejected (a 0-item page is useless).
-        let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_CATALOG_PAGE_SIZE", "0")]).unwrap_err();
-        assert!(e.contains("FILMFEST_CATALOG_PAGE_SIZE"), "{e}");
+        let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFESTIO_CATALOG_PAGE_SIZE", "0")]).unwrap_err();
+        assert!(e.contains("FILMFESTIO_CATALOG_PAGE_SIZE"), "{e}");
         // Non-integer is rejected.
         let e = cfg(&[
             ("TMDB_API_KEY", "k"),
-            ("FILMFEST_CATALOG_PAGE_SIZE", "many"),
+            ("FILMFESTIO_CATALOG_PAGE_SIZE", "many"),
         ])
         .unwrap_err();
-        assert!(e.contains("FILMFEST_CATALOG_PAGE_SIZE"), "{e}");
+        assert!(e.contains("FILMFESTIO_CATALOG_PAGE_SIZE"), "{e}");
     }
 
     #[test]
@@ -412,14 +423,14 @@ mod tests {
     fn crawl_overrides() {
         let c = cfg(&[
             ("TMDB_API_KEY", "k"),
-            ("FILMFEST_TMDB_RPS_LIMIT", "10"),
-            ("FILMFEST_TMDB_WORKERS", "4"),
-            ("FILMFEST_TMDB_RETRIES", "2"),
-            ("FILMFEST_TMDB_PROGRESS_INTERVAL_SECS", "0"),
-            ("FILMFEST_TMDB_CRAWL_LIMIT", "500"),
-            ("FILMFEST_WRITE_BATCH", "50"),
-            ("FILMFEST_WRITE_BATCH_IDLE_MS", "20"),
-            ("FILMFEST_TMDB_CACHE_URL", "redis://valkey:6379/0"),
+            ("FILMFESTIO_TMDB_RPS_LIMIT", "10"),
+            ("FILMFESTIO_TMDB_WORKERS", "4"),
+            ("FILMFESTIO_TMDB_RETRIES", "2"),
+            ("FILMFESTIO_TMDB_PROGRESS_INTERVAL_SECS", "0"),
+            ("FILMFESTIO_TMDB_CRAWL_LIMIT", "500"),
+            ("FILMFESTIO_WRITE_BATCH", "50"),
+            ("FILMFESTIO_WRITE_BATCH_IDLE_MS", "20"),
+            ("FILMFESTIO_TMDB_CACHE_URL", "redis://valkey:6379/0"),
         ])
         .unwrap();
         assert_eq!(c.tmdb_rps_limit, 10.0);
@@ -434,8 +445,8 @@ mod tests {
 
     #[test]
     fn bad_crawl_rps_fails() {
-        let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFEST_TMDB_RPS_LIMIT", "many")]).unwrap_err();
-        assert!(e.contains("FILMFEST_TMDB_RPS_LIMIT"), "{e}");
+        let e = cfg(&[("TMDB_API_KEY", "k"), ("FILMFESTIO_TMDB_RPS_LIMIT", "many")]).unwrap_err();
+        assert!(e.contains("FILMFESTIO_TMDB_RPS_LIMIT"), "{e}");
     }
 
     #[test]
@@ -448,7 +459,7 @@ mod tests {
     fn cdc_overrides() {
         let c = cfg(&[
             ("TMDB_API_KEY", "k"),
-            ("FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY", "2h30m"),
+            ("FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY", "2h30m"),
         ])
         .unwrap();
         assert_eq!(
@@ -461,19 +472,19 @@ mod tests {
     fn bad_cdc_delay_24h_fails() {
         let e = cfg(&[
             ("TMDB_API_KEY", "k"),
-            ("FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY", "25h0m"),
+            ("FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY", "25h0m"),
         ])
         .unwrap_err();
-        assert!(e.contains("FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY"), "{e}");
+        assert!(e.contains("FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY"), "{e}");
     }
 
     #[test]
     fn bad_cdc_delay_format_fails() {
         let e = cfg(&[
             ("TMDB_API_KEY", "k"),
-            ("FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY", "soon"),
+            ("FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY", "soon"),
         ])
         .unwrap_err();
-        assert!(e.contains("FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY"), "{e}");
+        assert!(e.contains("FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY"), "{e}");
     }
 }

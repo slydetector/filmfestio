@@ -1,10 +1,10 @@
-//! CLI: `filmfestd [serve]`. `serve` is the default when no subcommand is given.
+//! CLI: `filmfestio [serve]`. `serve` is the default when no subcommand is given.
 
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(
-    name = "filmfestd",
+    name = "filmfestio",
     version,
     about = "Film Festival catalog add-on for AIOStreams"
 )]
@@ -17,11 +17,11 @@ pub struct Args {
 pub enum Command {
     /// Run the HTTP daemon (manifest + healthz)
     Serve {
-        /// Bind port (overrides FILMFEST_PORT)
+        /// Bind port (overrides FILMFESTIO_PORT)
         #[arg(long)]
         port: Option<u16>,
 
-        /// Bind host (overrides FILMFEST_HOST)
+        /// Bind host (overrides FILMFESTIO_HOST)
         #[arg(long)]
         host: Option<String>,
     },

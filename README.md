@@ -1,6 +1,6 @@
-# filmfest — AIOStreams film-festival catalog
+# filmfestio — AIOStreams film-festival catalog
 
-Self-hosted daemon (`filmfestd`) that mirrors the TMDB movie seed, maintains
+Self-hosted daemon (`filmfestio`) that mirrors the TMDB movie seed, maintains
 a SQLite corpus, and serves an AIOStreams addon manifest + web dashboard.
 
 Docs live in `docs/` (see `07_plan.md` for the milestone index).
@@ -9,14 +9,27 @@ Docs live in `docs/` (see `07_plan.md` for the milestone index).
 
 ```sh
 make check                                  # fmt + clippy -D warnings + all tests
-TMDB_API_KEY=<key> make run                 # daemon on :7000, data in filmfest-data/
-make resetdb                                # delete filmfest.db; next run re-seeds
+TMDB_API_KEY=<key> make run                 # daemon on :7000, data in filmfestio-data/
+make resetdb                                # delete filmfestio.db; next run re-seeds
 ```
 
-Env vars: `TMDB_API_KEY` (required), `FILMFEST_PORT` (7000), `FILMFEST_HOST`
-(0.0.0.0), `FILMFEST_DATA_DIR` (filmfest-data/). CLI: `filmfestd serve
+Env vars: `TMDB_API_KEY` (required), `FILMFESTIO_PORT` (7000), `FILMFESTIO_HOST`
+(0.0.0.0), `FILMFESTIO_DATA_DIR` (filmfestio-data/). CLI: `filmfestio serve
 [--port N] [--host H]`. Logging level via `RUST_LOG`
-(default `filmfest=debug`).
+(default `filmfestio=debug`).
+
+### Docker
+
+```sh
+make docker-build                                  # build filmfestio:local
+TMDB_API_KEY=<key> make docker-run                 # run on :7000, data in filmfestio-data/
+make docker-publish IMG=ghcr.io/<you>/filmfestio    # multi-arch push (<sha> + latest)
+```
+
+`debian:bookworm-slim` + the `filmfestio` binary (UI assets are embedded in it).
+Runs as **root by default** — override with `docker run -u <uid>:<gid>` and make
+the `/data` volume writable by that UID. Data lives in `/data`
+(`FILMFESTIO_DATA_DIR`); mount a named volume or bind mount there.
 
 ## HTTP surface
 
@@ -45,9 +58,9 @@ Criteria M1.1–M1.16 are defined in `docs/08_m1_increments.md`.
 | --- | --- |
 | M1.1 | `make check && cargo build --release` |
 | M1.2 | `TMDB_API_KEY=foo make run` → `curl localhost:7000/healthz` → `{"db":"ok","state":...}` |
-| M1.3 | Start a second instance on the same `FILMFEST_DATA_DIR` → exit 3, message names `filmfest.db.lock`; kill the first, restart → success |
+| M1.3 | Start a second instance on the same `FILMFESTIO_DATA_DIR` → exit 3, message names `filmfestio.db.lock`; kill the first, restart → success |
 | M1.4 | `kill -TERM <pid>` → exit 0 in < 5 s, log shows WAL checkpoint; restart re-opens without re-migration |
-| M1.5 | Fresh `FILMFEST_DATA_DIR` → startup log `auto-seed starting` → `seed_date` + `tmdb_seed_ids` count match the streamed body (see `/api/status`) |
+| M1.5 | Fresh `FILMFESTIO_DATA_DIR` → startup log `auto-seed starting` → `seed_date` + `tmdb_seed_ids` count match the streamed body (see `/api/status`) |
 | M1.6 | `curl -X POST localhost:7000/api/actions/force-seed -H 'content-type: application/json' -d '{"date":"2026-11-15"}'` → 202; `/api/runs` detail reports the *actually used* date |
 | M1.7 | Force-seed the same date twice → second run `deletions: 0`, new `tmdb_runs` row |
 | M1.8 | `cargo test --test seed_stream` (fixture: vanished id deleted with children) |
@@ -63,9 +76,9 @@ Criteria M1.1–M1.16 are defined in `docs/08_m1_increments.md`.
 ## Verifying M2 — exact command per criterion
 
 Criteria M2.1–M2.14 are defined in `docs/09_m2_increments.md`. Crawl config
-is env-driven: `FILMFEST_TMDB_RPS_LIMIT` (38), `_WORKERS` (24), `_RETRIES`
+is env-driven: `FILMFESTIO_TMDB_RPS_LIMIT` (38), `_WORKERS` (24), `_RETRIES`
 (5), `_PROGRESS_INTERVAL_SECS` (10; `0`=off), `_CRAWL_LIMIT` (unset=all). A
-small live run: `FILMFEST_MAX_SEED_RECORDS=100 FILMFEST_TMDB_CRAWL_LIMIT=100
+small live run: `FILMFESTIO_MAX_SEED_RECORDS=100 FILMFESTIO_TMDB_CRAWL_LIMIT=100
 make run` (fresh data dir auto-seeds then auto-crawls).
 
 | # | Command / check |
@@ -78,7 +91,7 @@ make run` (fresh data dir auto-seeds then auto-crawls).
 | M2.6 | `cargo test --test writer` (new insert; existing update w/ `updated_at`/`updated_by`; `tmdb_releases` replace; 404/fail → no row) |
 | M2.7 | `cargo test --test crawl_pool` (200→upsert; 404→no retry; 5xx→retry; 401→abort; exhausted→failed, continues; bounded-queue backpressure) |
 | M2.8 | `cargo test --test web_api start_crawl_records_run_row` + live: `/api/runs` shows `kind:'crawl'` with ids/upserts/not_found/failures; `/api/status` `corpus.movies_ok` updated |
-| M2.9 | Fresh `FILMFEST_DATA_DIR` → startup log `auto-seed` → `corpus empty — auto-crawl`; mid-run `curl localhost:7000/api/status` → `state:'crawl'` + `crawl {done,total,rate,eta,...}`; dashboard **Crawl** panel live |
+| M2.9 | Fresh `FILMFESTIO_DATA_DIR` → startup log `auto-seed` → `corpus empty — auto-crawl`; mid-run `curl localhost:7000/api/status` → `state:'crawl'` + `crawl {done,total,rate,eta,...}`; dashboard **Crawl** panel live |
 | M2.10 | Mid-crawl `kill -TERM <pid>`, restart → planner re-derives only unfetched ids (no re-fetch); `corpus.unfetched` keeps shrinking across restarts until 0 |
 | M2.11 | `cargo test --test web_api` (status shape) + live `curl …/api/status` during a crawl (state + progress) |
 | M2.12 | No full-corpus buffer: the pool streams `ids` via `buffer_unordered(workers)` + one bounded writer queue (64) + `workers` in-flight responses; a 10 000-id run stays flat in RSS (`/proc/<pid>/status` VmRSS) |

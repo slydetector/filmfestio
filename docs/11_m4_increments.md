@@ -8,12 +8,12 @@ ends in a shippable state, and lists its own acceptance criteria (ACs). ACs cite
 the milestone criteria (M4.1–M4.9, below) by number — the detail lives only
 here.
 
-**Design source:** `02_filmfest_catalog_ideas.md` (the 2026-11-19 "M4 (MVP)
+**Design source:** `02_filmfestio_catalog_ideas.md` (the 2026-11-19 "M4 (MVP)
 surface" decision). **Not** the earlier per-user add/remove + config-prefix +
 dynamic-manifest direction — that is a **post-MVP** enhancement (see the
 "Deferred" note at the end), and none of it is built here.
 
-Shared: crate `filmfest`, edition `2024`. **No new crates** — the route reuses
+Shared: crate `filmfestio`, edition `2024`. **No new crates** — the route reuses
 `axum` (already present) and reads through `sqlx` on `store.pool()`. **No schema
 change**, **no new tables**, **no new build/CDC work** — the mirror + CDC from
 M1–M3 already maintain `tmdb_movies` and `tmdb_releases`. The only new code is
@@ -86,10 +86,10 @@ LIMIT :page OFFSET :skip
 
 | catalog id | name | `note` search string |
 |---|---|---|
-| `community.filmfest.cannes` | Cannes Film Festival | `cannes film festival` |
-| `community.filmfest.tiff` | Toronto (TIFF) | `toronto` |
-| `community.filmfest.berlinale` | Berlinale | `berlin` |
-| `community.filmfest.sundance` | Sundance | `sundance` |
+| `filmfestio.cannes` | Cannes Film Festival | `cannes film festival` |
+| `filmfestio.tiff` | Toronto (TIFF) | `toronto` |
+| `filmfestio.berlinale` | Berlinale | `berlin` |
+| `filmfestio.sundance` | Sundance | `sundance` |
 
 (These four are the MVP set. Adding a festival later is a one-line addition to
 the map + one manifest entry — no schema, build, or CDC change.)
@@ -150,7 +150,7 @@ verification.
   into id + extra, call the query, return `Json`); isolated so it is
   unit-testable against a temp store.
 - `src/web/mod.rs` — register the `catalog` + `logo` routes.
-- `src/config.rs` — `FILMFEST_CATALOG_PAGE_SIZE` (the page-size knob, default
+- `src/config.rs` — `FILMFESTIO_CATALOG_PAGE_SIZE` (the page-size knob, default
   40). The year options are computed per request, so no `AppState` change.
 - `assets/logo.png` — the embedded addon logo.
 - `tests/catalog.rs` (new) — temp store + seed rows; assert manifest shape, the
@@ -161,7 +161,7 @@ verification.
 - *Festival map* — `src/web/catalog.rs` owns the single source of truth:
   `enum Festival { Cannes, Tiff, Berlinale, Sundance }` with
   `fn from_catalog_id(&str) -> Option<Festival>` (match the id **suffix**
-  `cannes|tiff|berlinale|sundance` — the ids are `community.filmfest.{suffix}`)
+  `cannes|tiff|berlinale|sundance` — the ids are `filmfestio.{suffix}`)
   and `fn note_search(&self) -> &str` (`"cannes film festival"`, `"toronto"`,
   `"berlin"`, `"sundance"`). An id that doesn't map → `404` (not empty).
 - *Year options (manifest)* — for each festival, the `genre` extra's `options`
@@ -188,7 +188,7 @@ verification.
   page_size) -> Result<Vec<FilmRow>, …>`: the SQL in the contract — the year
   predicate + `DISTINCT` + `ORDER BY year DESC, m.title` + `LIMIT/OFFSET`, and
   the **genre predicate is active** (`AND lower(m.genres) LIKE …`; I2 asserts it
-  with tests). `page_size` comes from `FILMFEST_CATALOG_PAGE_SIZE` (default 40 —
+  with tests). `page_size` comes from `FILMFESTIO_CATALOG_PAGE_SIZE` (default 40 —
   matches the grid's `pageSize`).
 - *Meta builder* — `catalog.rs::to_metas(rows) -> Json`:
   `id = format!("tmdb:{id}")`, `name = title`,
@@ -211,7 +211,7 @@ verification.
   premiere years (newest first, from a seeded temp store), plus a `search` and
   `skip` extra; `resources` is `[catalog]`; `idPrefixes` is `["tmdb:"]`.
   *(M4.2)*
-- I1.2 `GET /catalog/movie/community.filmfest.cannes.json` (no extra) over a
+- I1.2 `GET /catalog/movie/filmfestio.cannes.json` (no extra) over a
   seeded store returns `{ "metas": […] }` with the festival's `type=1`
   premiere films, deduped by id, ordered `year DESC, title`. *(M4.3, M4.7)*
 - I1.3 `GET /catalog/movie/{unknown}.json` (an id that is not one of the four)
@@ -264,8 +264,8 @@ stateful precedent (UUID/alias → DB). See `01_addon_sdk.md`.
   never in the config, always in the manifest.
 
 **Catalog id scheme**
-- Built-in: `community.filmfest.{suffix}` (`cannes|tiff|berlinale|sundance`).
-- User: `community.filmfest.{id}` (the entry's `id`).
+- Built-in: `filmfestio.{suffix}` (`cannes|tiff|berlinale|sundance`).
+- User: `filmfestio.{id}` (the entry's `id`).
 
 **Files**
 - `migrations/0002_user_configs.sql` — the `user_configs` table (`token` PK,
@@ -291,7 +291,7 @@ stateful precedent (UUID/alias → DB). See `01_addon_sdk.md`.
   500.
 - *Dynamic manifest* — `manifest_catalogs(pool, page_size, config)`: the
   built-in four (year options from the mirror, as now) **plus** one catalog per
-  `config.shelves` entry (`id: community.filmfest.{id}`, `name: entry.name`,
+  `config.shelves` entry (`id: filmfestio.{id}`, `name: entry.name`,
   the same `genre`/`search`/`skip` extras; a user shelf's `genre` options are
   the premiere years of its `search` term's films).
 - *Catalog-by-shelf* — `catalog_core` resolves the id: built-in suffix →
@@ -308,18 +308,18 @@ stateful precedent (UUID/alias → DB). See `01_addon_sdk.md`.
   (the current behavior) — back-compat. *(M4.2)*
 - I2.2 `GET /{token}/manifest.json` for a stored config serves the built-in four
   **plus** one catalog per `shelves` entry, each with
-  `id: community.filmfest.{id}` and `name` from the entry. *(M4.2)*
+  `id: filmfestio.{id}` and `name` from the entry. *(M4.2)*
 - I2.3 An **unknown token** (`/{token}/manifest.json` with no such row) serves the
   built-in four only (no 500). Bad `config_json` (valid token, malformed JSON)
   → built-in four only. *(new)*
-- I2.4 `GET /{token}/catalog/movie/community.filmfest.{id}.json` (where `{id}` is
+- I2.4 `GET /{token}/catalog/movie/filmfestio.{id}.json` (where `{id}` is
   a **shelf id** in the stored config) returns the films matching that shelf's
   `search` term (the same query as the built-ins, with the shelf's term).
   *(M4.3)*
 - I2.5 A catalog id whose suffix is neither a built-in festival nor a shelf id in
   the stored config → 404. *(M4.3)*
 - I2.6 A built-in shelf resolves via the token-prefixed URL the same as without
-  the prefix (`/{token}/catalog/movie/community.filmfest.cannes.json` works
+  the prefix (`/{token}/catalog/movie/filmfestio.cannes.json` works
   identically). *(M4.3)*
 
 ---
@@ -373,9 +373,9 @@ shelf, manage shelves, and copy the per-user install URL.
   `{ token, install_url, configure_url }`. Writes go through the single writer
   task (a `WriteJob::SaveUserConfig`), consistent with the rest of the daemon.
 - *External base URL (reverse proxy)* — the `install_url` / `configure_url` (and
-  the manifest `logo`) are built from the **external base URL**: `FILMFEST_BASE_URL`
+  the manifest `logo`) are built from the **external base URL**: `FILMFESTIO_BASE_URL`
   when set (the address the user's browser reaches — an HTTPS host, a different
-  port, or a path prefix like `…/filmfest`), else `http://{host}:{port}` (direct
+  port, or a path prefix like `…/filmfestio`), else `http://{host}:{port}` (direct
   access). A trailing slash is trimmed. Without it, a reverse-proxied install
   URL would point at the daemon's bind address, not the public one.
 - *Configure page* — a single embedded HTML page, served at `/configure` (new)

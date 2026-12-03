@@ -2,7 +2,7 @@
 //! buffer that mirrors the same lines (surfaced later via `/api/log`).
 //!
 //! Logging is configured exclusively via `RUST_LOG` (default
-//! `filmfest=debug`: this crate at debug, other crates silent);
+//! `filmfestio=debug`: this crate at debug, other crates silent);
 //! there is no project-specific log-level variable.
 
 use std::collections::VecDeque;
@@ -78,7 +78,7 @@ pub fn init() -> Ring {
     let ring2 = ring.clone();
     ONCE.call_once(move || {
         let filter = EnvFilter::try_from_env("RUST_LOG")
-            .unwrap_or_else(|_| EnvFilter::new("filmfest=debug"));
+            .unwrap_or_else(|_| EnvFilter::new("filmfestio=debug"));
         let ansi = std::io::stdout().is_terminal();
         let layer = tracing_subscriber::fmt::layer::<Registry>()
             .event_format(Tee { ring: ring2 })

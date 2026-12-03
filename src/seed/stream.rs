@@ -79,7 +79,7 @@ pub struct IngestReport {
     /// the requested date (date fallback, M1.6).
     pub date_used: String,
     pub url: String,
-    /// Rows loaded (after any `FILMFEST_MAX_SEED_RECORDS` cap).
+    /// Rows loaded (after any `FILMFESTIO_MAX_SEED_RECORDS` cap).
     pub row_count: u64,
     /// Lines in the stream (good + malformed).
     pub total_lines: u64,

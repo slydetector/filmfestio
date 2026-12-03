@@ -10,12 +10,12 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use filmfest::config::Config;
-use filmfest::state::{CrawlConfig, Daemon};
-use filmfest::store::Store;
-use filmfest::tmdb::TmdbClient;
-use filmfest::web::AppState;
-use filmfest::web::router;
+use filmfestio::config::Config;
+use filmfestio::state::{CrawlConfig, Daemon};
+use filmfestio::store::Store;
+use filmfestio::tmdb::TmdbClient;
+use filmfestio::web::AppState;
+use filmfestio::web::router;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use tower::util::ServiceExt;
@@ -46,10 +46,10 @@ async fn make_app(dir: &Path) -> AppState {
         crawl,
         Duration::ZERO,
     );
-    AppState::new(daemon, filmfest::log::init(), Arc::new(cfg))
+    AppState::new(daemon, filmfestio::log::init(), Arc::new(cfg))
 }
 
-/// Like `make_app`, but with a custom `base_url` (the `FILMFEST_BASE_URL`
+/// Like `make_app`, but with a custom `base_url` (the `FILMFESTIO_BASE_URL`
 /// knob) — for the reverse-proxy / external-URL tests.
 async fn make_app_with_base_url(dir: &Path, base_url: &str) -> AppState {
     let cfg = Config {
@@ -74,11 +74,11 @@ async fn make_app_with_base_url(dir: &Path, base_url: &str) -> AppState {
         crawl,
         Duration::ZERO,
     );
-    AppState::new(daemon, filmfest::log::init(), Arc::new(cfg))
+    AppState::new(daemon, filmfestio::log::init(), Arc::new(cfg))
 }
 
 /// Like `make_app`, but with a custom `catalog_page_size` (the
-/// `FILMFEST_CATALOG_PAGE_SIZE` knob) — for the configurable-page-size test.
+/// `FILMFESTIO_CATALOG_PAGE_SIZE` knob) — for the configurable-page-size test.
 async fn make_app_with_page_size(dir: &Path, page_size: i64) -> AppState {
     let cfg = Config {
         data_dir: dir.to_path_buf(),
@@ -102,7 +102,7 @@ async fn make_app_with_page_size(dir: &Path, page_size: i64) -> AppState {
         crawl,
         Duration::ZERO,
     );
-    AppState::new(daemon, filmfest::log::init(), Arc::new(cfg))
+    AppState::new(daemon, filmfestio::log::init(), Arc::new(cfg))
 }
 
 async fn get(app: &AppState, uri: &str) -> (StatusCode, Value) {
@@ -218,7 +218,7 @@ async fn manifest_lists_four_festivals_with_year_options() {
 
     let (st, v) = get(&app, "/manifest.json").await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(v["id"], "community.filmfest");
+    assert_eq!(v["id"], "filmfestio");
     assert_eq!(v["idPrefixes"][0], "tmdb:");
     assert_eq!(v["resources"][0]["name"], "catalog");
 
@@ -228,10 +228,10 @@ async fn manifest_lists_four_festivals_with_year_options() {
     assert_eq!(
         ids,
         vec![
-            "community.filmfest.cannes",
-            "community.filmfest.tiff",
-            "community.filmfest.berlinale",
-            "community.filmfest.sundance"
+            "filmfestio.cannes",
+            "filmfestio.tiff",
+            "filmfestio.berlinale",
+            "filmfestio.sundance"
         ]
     );
 
@@ -304,7 +304,7 @@ async fn catalog_returns_festival_films_deduped_and_sorted() {
     )
     .await;
 
-    let (st, v) = get(&app, "/catalog/movie/community.filmfest.cannes.json").await;
+    let (st, v) = get(&app, "/catalog/movie/filmfestio.cannes.json").await;
     assert_eq!(st, StatusCode::OK);
     let metas = v["metas"].as_array().unwrap();
     let names: Vec<&str> = metas.iter().map(|m| m["name"].as_str().unwrap()).collect();
@@ -319,7 +319,7 @@ async fn catalog_returns_festival_films_deduped_and_sorted() {
 async fn catalog_404_for_unknown_id() {
     let dir = tempfile::tempdir().unwrap();
     let app = make_app(dir.path()).await;
-    let (st, _) = get(&app, "/catalog/movie/community.filmfest.nope.json").await;
+    let (st, _) = get(&app, "/catalog/movie/filmfestio.nope.json").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
@@ -335,11 +335,7 @@ async fn catalog_year_filter_uses_release_row_year() {
     insert_movie(&pool, 21, "Twenty Twenty Six", None, None, None, None).await;
     insert_release(&pool, 21, "2026-05-13", "Cannes Film Festival").await;
 
-    let (st, v) = get(
-        &app,
-        "/catalog/movie/community.filmfest.cannes/genre=2026.json",
-    )
-    .await;
+    let (st, v) = get(&app, "/catalog/movie/filmfestio.cannes/genre=2026.json").await;
     assert_eq!(st, StatusCode::OK);
     let names: Vec<&str> = v["metas"]
         .as_array()
@@ -350,11 +346,7 @@ async fn catalog_year_filter_uses_release_row_year() {
     assert_eq!(names, vec!["Twenty Twenty Six"]);
     assert_eq!(v["metas"][0]["releaseInfo"], "2026");
 
-    let (_, v) = get(
-        &app,
-        "/catalog/movie/community.filmfest.cannes/genre=2024.json",
-    )
-    .await;
+    let (_, v) = get(&app, "/catalog/movie/filmfestio.cannes/genre=2024.json").await;
     let names: Vec<&str> = v["metas"]
         .as_array()
         .unwrap()
@@ -378,7 +370,7 @@ async fn catalog_excludes_short_films_by_default() {
     insert_movie(&pool, 52, "Unknown Runtime Film", None, None, None, None).await;
     insert_release(&pool, 52, "2026-05-13", "Cannes Film Festival").await;
 
-    let (st, v) = get(&app, "/catalog/movie/community.filmfest.cannes.json").await;
+    let (st, v) = get(&app, "/catalog/movie/filmfestio.cannes.json").await;
     assert_eq!(st, StatusCode::OK);
     let names: Vec<&str> = v["metas"]
         .as_array()
@@ -406,11 +398,7 @@ async fn catalog_pagination_skips_a_page() {
         insert_release(&pool, id, "2026-05-13", "Cannes Film Festival").await;
     }
     // Page 1: the first 40 (Film 01..Film 40).
-    let (_, v1) = get(
-        &app,
-        "/catalog/movie/community.filmfest.cannes/genre=2026.json",
-    )
-    .await;
+    let (_, v1) = get(&app, "/catalog/movie/filmfestio.cannes/genre=2026.json").await;
     let n1 = v1["metas"].as_array().unwrap().len();
     assert_eq!(n1, 40, "page size is 40");
     assert_eq!(v1["metas"][0]["name"], "Film 01");
@@ -418,7 +406,7 @@ async fn catalog_pagination_skips_a_page() {
     // Page 2 (skip=40): the remaining 5 (Film 41..Film 45).
     let (_, v2) = get(
         &app,
-        "/catalog/movie/community.filmfest.cannes/genre=2026&skip=40.json",
+        "/catalog/movie/filmfestio.cannes/genre=2026&skip=40.json",
     )
     .await;
     let metas = v2["metas"].as_array().unwrap();
@@ -444,15 +432,11 @@ async fn catalog_pagination_client_url_shape() {
         insert_release(&pool, id, "2026-05-13", "Cannes Film Festival").await;
     }
     // Page 1 (client shape, no extra).
-    let (st, v1) = get(&app, "/catalog/movie/community.filmfest.cannes.json").await;
+    let (st, v1) = get(&app, "/catalog/movie/filmfestio.cannes.json").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v1["metas"].as_array().unwrap().len(), 40);
     // Page 2 (client shape, `{id}.json/skip=40`): the remaining 5.
-    let (st, v2) = get(
-        &app,
-        "/catalog/movie/community.filmfest.cannes.json/skip=40",
-    )
-    .await;
+    let (st, v2) = get(&app, "/catalog/movie/filmfestio.cannes.json/skip=40").await;
     assert_eq!(
         st,
         StatusCode::OK,
@@ -465,7 +449,7 @@ async fn catalog_pagination_client_url_shape() {
     // A filtered client-shape request also resolves (year + skip).
     let (st, v3) = get(
         &app,
-        "/catalog/movie/community.filmfest.cannes.json/genre=2026&skip=40",
+        "/catalog/movie/filmfestio.cannes.json/genre=2026&skip=40",
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -474,7 +458,7 @@ async fn catalog_pagination_client_url_shape() {
 
 #[tokio::test]
 async fn catalog_page_size_is_configurable() {
-    // `FILMFEST_CATALOG_PAGE_SIZE` is honored end-to-end: the manifest reports
+    // `FILMFESTIO_CATALOG_PAGE_SIZE` is honored end-to-end: the manifest reports
     // it as `pageSize`, and the catalog uses it as the SQL `LIMIT`.
     let dir = tempfile::tempdir().unwrap();
     let page_size: i64 = 5;
@@ -491,19 +475,15 @@ async fn catalog_page_size_is_configurable() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|c| c["id"] == "community.filmfest.cannes")
+        .find(|c| c["id"] == "filmfestio.cannes")
         .unwrap();
     assert_eq!(cannes["pageSize"], page_size);
     // The catalog honors it: 12 films over pages of 5 → 5, 5, 2.
-    let (_, p1) = get(&app, "/catalog/movie/community.filmfest.cannes.json").await;
+    let (_, p1) = get(&app, "/catalog/movie/filmfestio.cannes.json").await;
     assert_eq!(p1["metas"].as_array().unwrap().len(), 5);
-    let (_, p2) = get(&app, "/catalog/movie/community.filmfest.cannes.json/skip=5").await;
+    let (_, p2) = get(&app, "/catalog/movie/filmfestio.cannes.json/skip=5").await;
     assert_eq!(p2["metas"].as_array().unwrap().len(), 5);
-    let (_, p3) = get(
-        &app,
-        "/catalog/movie/community.filmfest.cannes.json/skip=10",
-    )
-    .await;
+    let (_, p3) = get(&app, "/catalog/movie/filmfestio.cannes.json/skip=10").await;
     assert_eq!(p3["metas"].as_array().unwrap().len(), 2);
 }
 
@@ -539,11 +519,7 @@ async fn catalog_year_value_is_percent_decoded() {
     insert_release(&pool, 41, "2024-05-13", "Cannes Film Festival").await;
 
     // %32 = '2': `20%326` decodes to `2026`.
-    let (st, v) = get(
-        &app,
-        "/catalog/movie/community.filmfest.cannes/genre=20%326.json",
-    )
-    .await;
+    let (st, v) = get(&app, "/catalog/movie/filmfestio.cannes/genre=20%326.json").await;
     assert_eq!(st, StatusCode::OK);
     let names: Vec<&str> = v["metas"]
         .as_array()
@@ -578,11 +554,7 @@ async fn meta_shape_id_poster_releaseinfo_genres() {
     insert_movie(&pool, 31, "No Poster", None, None, None, None).await;
     insert_release(&pool, 31, "2026-05-13", "Cannes Film Festival").await;
 
-    let (st, v) = get(
-        &app,
-        "/catalog/movie/community.filmfest.cannes/genre=2026.json",
-    )
-    .await;
+    let (st, v) = get(&app, "/catalog/movie/filmfestio.cannes/genre=2026.json").await;
     assert_eq!(st, StatusCode::OK);
     let metas = v["metas"].as_array().unwrap();
 
@@ -648,11 +620,11 @@ async fn manifest_token_adds_user_shelves_to_built_in_four() {
     assert_eq!(
         ids,
         vec![
-            "community.filmfest.cannes",
-            "community.filmfest.tiff",
-            "community.filmfest.berlinale",
-            "community.filmfest.sundance",
-            "community.filmfest.a1b2c3"
+            "filmfestio.cannes",
+            "filmfestio.tiff",
+            "filmfestio.berlinale",
+            "filmfestio.sundance",
+            "filmfestio.a1b2c3"
         ]
     );
     // The user shelf has the right name + its own year options (2026).
@@ -723,7 +695,7 @@ async fn catalog_token_returns_user_shelf_films() {
     )
     .await;
 
-    let (st, v) = get(&app, "/tok1/catalog/movie/community.filmfest.a1b2c3.json").await;
+    let (st, v) = get(&app, "/tok1/catalog/movie/filmfestio.a1b2c3.json").await;
     assert_eq!(st, StatusCode::OK);
     let names: Vec<&str> = v["metas"]
         .as_array()
@@ -750,7 +722,7 @@ async fn catalog_token_404_for_unknown_shelf_id() {
     )
     .await;
     // "zzz" is neither a built-in nor in the stored config → 404.
-    let (st, _) = get(&app, "/tok1/catalog/movie/community.filmfest.zzz.json").await;
+    let (st, _) = get(&app, "/tok1/catalog/movie/filmfestio.zzz.json").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
@@ -768,9 +740,9 @@ async fn catalog_token_built_in_matches_no_prefix() {
     )
     .await;
     // Built-in via the token prefix.
-    let (_, v_prefixed) = get(&app, "/tok1/catalog/movie/community.filmfest.cannes.json").await;
+    let (_, v_prefixed) = get(&app, "/tok1/catalog/movie/filmfestio.cannes.json").await;
     // Built-in without the prefix.
-    let (_, v_plain) = get(&app, "/catalog/movie/community.filmfest.cannes.json").await;
+    let (_, v_plain) = get(&app, "/catalog/movie/filmfestio.cannes.json").await;
     assert_eq!(
         v_prefixed["metas"], v_plain["metas"],
         "built-in resolves identically with/without the token prefix"
@@ -1028,7 +1000,7 @@ async fn save_config_existing_token_updates_in_place() {
 async fn save_config_install_url_uses_base_url() {
     let dir = tempfile::tempdir().unwrap();
     // A reverse-proxy external URL (HTTPS, a different host, a path prefix).
-    let app = make_app_with_base_url(dir.path(), "https://films.example.com/filmfest").await;
+    let app = make_app_with_base_url(dir.path(), "https://films.example.com/filmfestio").await;
 
     let (st, v) = post_json(
         &app,
@@ -1042,23 +1014,23 @@ async fn save_config_install_url_uses_base_url() {
     // including the path prefix.
     assert_eq!(
         v["install_url"].as_str().unwrap(),
-        &format!("https://films.example.com/filmfest/{token}/manifest.json")
+        &format!("https://films.example.com/filmfestio/{token}/manifest.json")
     );
     assert_eq!(
         v["configure_url"].as_str().unwrap(),
-        &format!("https://films.example.com/filmfest/{token}/configure")
+        &format!("https://films.example.com/filmfestio/{token}/configure")
     );
 }
 
 #[tokio::test]
 async fn manifest_logo_uses_base_url() {
     let dir = tempfile::tempdir().unwrap();
-    let app = make_app_with_base_url(dir.path(), "https://films.example.com/filmfest/").await;
+    let app = make_app_with_base_url(dir.path(), "https://films.example.com/filmfestio/").await;
 
     let (st, m) = get(&app, "/manifest.json").await;
     assert_eq!(st, StatusCode::OK);
     // The trailing slash is trimmed (no `//logo.png`).
-    assert_eq!(m["logo"], "https://films.example.com/filmfest/logo.png");
+    assert_eq!(m["logo"], "https://films.example.com/filmfestio/logo.png");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

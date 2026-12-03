@@ -224,7 +224,7 @@ release lists), so the queue holds well under ~100 MB worst case.
   original single-Connection + Mutex sketch below.)
 - Pragmas on open: `journal_mode=WAL`, `synchronous=NORMAL`,
   `foreign_keys=ON`, `busy_timeout=5000`.
-- DB file default `filmfest-data/filmfest.db` (`FILMFEST_DATA_DIR` to
+- DB file default `filmfestio-data/filmfestio.db` (`FILMFESTIO_DATA_DIR` to
   override). WAL creates
   `-wal`/`-shm` siblings — the data dir is ours, no surprises.
 
@@ -391,11 +391,11 @@ operations are the same; their surface is now:
   action parameters for trial runs.
 - **Observability**: `GET /api/status` + `GET /api/runs` (the old `status`
   payload plus per-run history) and the UI dashboard. A read-only
-  `filmfest-cli` may ship in the image for terminal operators.
+  `filmfestio-cli` may ship in the image for terminal operators.
 
 Config (same semantics): `TMDB_API_KEY` env var (required, validated up
 front with one `GET /3/configuration` call; never persisted), data dir
-`./data` (`FILMFEST_DATA_DIR`), rate/workers/retries per the daemon config
+`./data` (`FILMFESTIO_DATA_DIR`), rate/workers/retries per the daemon config
 table. Failure semantics replace the old exit-code contract: seed
 acquisition failure aborts before the crawl; mid-crawl failures are
 recorded in `tmdb_fetch_failures` and the run row in `tmdb_runs` (UI + `runs.detail`

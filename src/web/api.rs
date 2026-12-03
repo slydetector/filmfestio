@@ -281,7 +281,7 @@ async fn corpus_block(s: &AppState) -> Value {
         .daemon
         .store()
         .data_dir()
-        .join("filmfest.db")
+        .join("filmfestio.db")
         .metadata()
         .map(|m| m.len())
         .unwrap_or(0);
@@ -450,7 +450,7 @@ pub(crate) struct ForceSeedBody {
 /// `POST /api/actions/start-crawl` — body `{ "limit": N? }`. Starts a TMDB
 /// crawl of the unfetched ids (popularity-ordered). 202 + accepted; 409 while
 /// Crawl (single-flight) or Paused. The per-run `limit` caps items fetched and
-/// overrides the config `FILMFEST_TMDB_CRAWL_LIMIT` when present.
+/// overrides the config `FILMFESTIO_TMDB_CRAWL_LIMIT` when present.
 pub(crate) async fn start_crawl(
     State(s): State<AppState>,
     Json(body): Json<StartCrawlBody>,

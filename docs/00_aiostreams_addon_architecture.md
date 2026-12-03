@@ -171,7 +171,7 @@ addons to Jellyfin clients.
 | [Watch state](https://docs.aiostreams.viren070.me/reference/addon-protocol/watch-state/) | The `watch_state` resource |
 
 Metadata extensions most relevant to a film festival catalog (full details in
-`02_filmfest_catalog_ideas.md`):
+`02_filmfestio_catalog_ideas.md`):
 
 - Catalog entries and metas accept `ids` (provider ids), `landscapePoster`,
   `originalTitle`, `tagline`, `people`, `certification`, `criticRating`,

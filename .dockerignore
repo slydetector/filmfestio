@@ -1,0 +1,5 @@
+target/
+tmp/
+filmfestio-data/
+.git/
+docs/

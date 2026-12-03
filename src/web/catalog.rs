@@ -16,14 +16,14 @@ use sqlx::SqlitePool;
 use super::AppState;
 
 /// The addon id; a festival catalog id is `{ADDON_ID}.{suffix}`.
-pub const ADDON_ID: &str = "community.filmfest";
+pub const ADDON_ID: &str = "filmfestio";
 
 /// Default catalog page size (one grid page of posters). Configurable via
-/// `FILMFEST_CATALOG_PAGE_SIZE` (see `config`); raise it to fit a whole
+/// `FILMFESTIO_CATALOG_PAGE_SIZE` (see `config`); raise it to fit a whole
 /// festival on one page (e.g. for a full-catalog shuffle in AIOStreams).
 pub const PAGE_SIZE: i64 = 40;
 
-/// A hardcoded MVP festival. The catalog id is `community.filmfest.{suffix}`.
+/// A hardcoded MVP festival. The catalog id is `filmfestio.{suffix}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Festival {
     Cannes,
@@ -508,22 +508,22 @@ mod tests {
     #[test]
     fn from_catalog_id_maps_suffixes() {
         assert_eq!(
-            Festival::from_catalog_id("community.filmfest.cannes"),
+            Festival::from_catalog_id("filmfestio.cannes"),
             Some(Festival::Cannes)
         );
         assert_eq!(
-            Festival::from_catalog_id("community.filmfest.tiff"),
+            Festival::from_catalog_id("filmfestio.tiff"),
             Some(Festival::Tiff)
         );
         assert_eq!(
-            Festival::from_catalog_id("community.filmfest.berlinale"),
+            Festival::from_catalog_id("filmfestio.berlinale"),
             Some(Festival::Berlinale)
         );
         assert_eq!(
-            Festival::from_catalog_id("community.filmfest.sundance"),
+            Festival::from_catalog_id("filmfestio.sundance"),
             Some(Festival::Sundance)
         );
-        assert_eq!(Festival::from_catalog_id("community.filmfest.nope"), None);
+        assert_eq!(Festival::from_catalog_id("filmfestio.nope"), None);
         assert_eq!(
             Festival::from_catalog_id("other.cannes"),
             Some(Festival::Cannes)
@@ -559,30 +559,30 @@ mod tests {
     fn split_catalog_path_handles_both_url_shapes() {
         // Shape 2 (client): `{id}.json/{extra}` — `.json` trails the id.
         assert_eq!(
-            split_catalog_path("community.filmfest.tiff.json"),
-            ("community.filmfest.tiff", None)
+            split_catalog_path("filmfestio.tiff.json"),
+            ("filmfestio.tiff", None)
         );
         assert_eq!(
-            split_catalog_path("community.filmfest.tiff.json/skip=40"),
-            ("community.filmfest.tiff", Some("skip=40"))
+            split_catalog_path("filmfestio.tiff.json/skip=40"),
+            ("filmfestio.tiff", Some("skip=40"))
         );
         assert_eq!(
-            split_catalog_path("community.filmfest.cannes.json/genre=2024&search=drama"),
-            ("community.filmfest.cannes", Some("genre=2024&search=drama"))
+            split_catalog_path("filmfestio.cannes.json/genre=2024&search=drama"),
+            ("filmfestio.cannes", Some("genre=2024&search=drama"))
         );
         // Shape 1 (tests): `{id}/{extra}.json` — `.json` trails the extra.
         assert_eq!(
-            split_catalog_path("community.filmfest.cannes/genre=2026.json"),
-            ("community.filmfest.cannes", Some("genre=2026"))
+            split_catalog_path("filmfestio.cannes/genre=2026.json"),
+            ("filmfestio.cannes", Some("genre=2026"))
         );
         assert_eq!(
-            split_catalog_path("community.filmfest.cannes/genre=2026&skip=40.json"),
-            ("community.filmfest.cannes", Some("genre=2026&skip=40"))
+            split_catalog_path("filmfestio.cannes/genre=2026&skip=40.json"),
+            ("filmfestio.cannes", Some("genre=2026&skip=40"))
         );
         // No `.json` at all (defensive): id passes through, extra still split.
         assert_eq!(
-            split_catalog_path("community.filmfest.tiff/skip=40"),
-            ("community.filmfest.tiff", Some("skip=40"))
+            split_catalog_path("filmfestio.tiff/skip=40"),
+            ("filmfestio.tiff", Some("skip=40"))
         );
     }
 
@@ -597,19 +597,19 @@ mod tests {
         };
         // Built-in festival.
         assert_eq!(
-            resolve_search("community.filmfest.cannes", &cfg).as_deref(),
+            resolve_search("filmfestio.cannes", &cfg).as_deref(),
             Some("cannes film festival")
         );
         // User shelf.
         assert_eq!(
-            resolve_search("community.filmfest.a1b2c3", &cfg).as_deref(),
+            resolve_search("filmfestio.a1b2c3", &cfg).as_deref(),
             Some("venice film festival")
         );
         // Unknown (neither built-in nor in the config).
-        assert_eq!(resolve_search("community.filmfest.zzz", &cfg), None);
+        assert_eq!(resolve_search("filmfestio.zzz", &cfg), None);
         // Empty config → only built-ins resolve.
         assert_eq!(
-            resolve_search("community.filmfest.a1b2c3", &UserConfig::default()),
+            resolve_search("filmfestio.a1b2c3", &UserConfig::default()),
             None
         );
     }

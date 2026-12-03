@@ -5,7 +5,7 @@ scope, acceptance criteria, and design.
 
 | # | Milestone | One-liner | Detail |
 | --- | --- | --- | --- |
-| M1 | **Daemon shell + seed ingestion** | `filmfestd` runs, creates the schema, downloads + diffs the dated TMDB seed, exposes status over HTTP — no API key needed | `08_m1_increments.md` |
+| M1 | **Daemon shell + seed ingestion** | `filmfestio` runs, creates the schema, downloads + diffs the dated TMDB seed, exposes status over HTTP — no API key needed | `08_m1_increments.md` |
 | M2 | **Crawl** | full 1.28M-movie fetch (details + release_dates) with rate limiting, upsert, resumability, progress | `09_m2_increments.md` |
 | M3 | **Daily CDC** | built-in scheduler, cursor + per-day windows, deletions, gap repair | (to be written) |
 | M4 | **AIOStreams addon** | manifest, `festivals` + `recent-premieres` catalogs, `meta`, validated against a live AIOStreams instance | (to be written) |
@@ -13,7 +13,7 @@ scope, acceptance criteria, and design.
 
 ## M1 — Daemon shell + seed ingestion
 
-**Goal:** a running `filmfestd` that owns a SQLite database with the full
+**Goal:** a running `filmfestio` that owns a SQLite database with the full
 final schema, acquires and records the official dated seed, performs the
 seed diff (including deletions), and reports all of it over HTTP —
 end-to-end verifiable **without a TMDB API key**.

@@ -6,7 +6,7 @@ acceptance criteria (ACs). Increment ACs cite the milestone criteria
 (M2.1–M2.16, below) by number — the detail lives only here, not in
 `07_plan.md` (see the duplication rule there).
 
-Shared: crate `filmfest` (lib + thin `main`), edition `2024`, deps from the
+Shared: crate `filmfestio` (lib + thin `main`), edition `2024`, deps from the
 daemon doc §8 (`reqwest`, `sqlx`, `jiff`, `serde`, `thiserror`, `tracing`,
 `tokio` + `tokio-util`) plus `governor` (I2 — the shared rate limiter),
 `redis` (I7 — the async client for the Valkey response-cache sidecar), and
@@ -23,7 +23,7 @@ docs, re-check its current name and status on crates.io before adopting it.
 
 ## M2 contract (milestone-level)
 
-**Goal:** `filmfestd` fetches the full TMDB movie corpus (detail +
+**Goal:** `filmfestio` fetches the full TMDB movie corpus (detail +
 `release_dates` for every seed id) at a bounded rate, upserts it into
 SQLite with per-movie durability, records each run, and reports progress —
 a one-off ~8 h crawl that is resumable from the DB and, on first
@@ -64,7 +64,7 @@ to build a 4–8 GB corpus that is never fully in memory. This is asserted by
 M2.12.
 
 **Out of scope (later milestones):** daily CDC + scheduler (M3), REPAIR
-mode + gap repair (M3), addon catalog/meta routes (M4), `filmfest-cli`,
+mode + gap repair (M3), addon catalog/meta routes (M4), `filmfestio-cli`,
 Docker image (M5), lazy credits in `meta_cache` (M4). M2 writes the corpus
 only; it does not serve catalogs.
 
@@ -111,7 +111,7 @@ ACs, which cite these by number.
   materialization); a full crawl holds no more than one job list + one
   bounded write queue + a bounded number of in-flight responses.
 - M2.13 A time-based progress log line is emitted on a fixed interval
-  (default 10 s, `FILMFEST_TMDB_PROGRESS_INTERVAL_SECS`; `0` disables it), summarizing
+  (default 10 s, `FILMFESTIO_TMDB_PROGRESS_INTERVAL_SECS`; `0` disables it), summarizing
   done/total, percentage, current rate, ETA, and the `ok` / `not_found` /
   `failed` counts; a final summary line is logged at run completion.
 - M2.14 Full M2 pass: with the daemon running, every M2 criterion in
@@ -123,7 +123,7 @@ ACs, which cite these by number.
   `readonly` (serve cached, fetch on miss but do **not** store),
   `airgapped` (fully offline — serve cached, skip on miss). The cache is
   external to
-  `filmfest.db` and to the process (the M2.12 streaming invariant is
+  `filmfestio.db` and to the process (the M2.12 streaming invariant is
   unchanged).
 - M2.16 A fully-warm cache yields a full crawl with **zero** TMDB API calls
   at local, unpaced speed — the offline/lightning testing use case.
@@ -194,7 +194,7 @@ is the pacing mechanism (P1 §6). 429 handling lives in I5 (honor
 
 - **`governor`** (live `cargo add governor`, current stable): a direct token
   bucket, capacity 50, refill `rate` tokens/sec (default **38**,
-  `FILMFEST_TMDB_RPS_LIMIT`), shared across workers via `Arc`. Workers call
+  `FILMFESTIO_TMDB_RPS_LIMIT`), shared across workers via `Arc`. Workers call
   `limiter.until_ready().await` before each request. Chosen over a
   hand-rolled bucket because the P1 429-nudge (a runtime refill change) is
   **dropped**: honoring `Retry-After` per request (I5) is sufficient for
@@ -308,7 +308,7 @@ a real writer over temp SQLite).
 
 **Design**
 
-- *Workers* — `--workers`/`FILMFEST_TMDB_WORKERS` (default 24) `tokio` **async
+- *Workers* — `--workers`/`FILMFESTIO_TMDB_WORKERS` (default 24) `tokio` **async
   tasks** (not OS threads — tokio multiplexes them over the core-count
   thread pool; a worker mostly parks awaiting I/O). 24 is tuned to saturate
   38 rps: at ~200 ms/response, sustaining 38 rps needs ~8 in flight
@@ -326,7 +326,7 @@ a real writer over temp SQLite).
      seconds, capped ~60 s; else the body's `retry_after`), sleep it, retry.
      No `Retry-After` present → fall back to exponential backoff
      1s,2s,4s,8s,16s (+25% jitter). `5xx` → same exponential backoff, up to
-     `--retries`/`FILMFEST_TMDB_RETRIES` (default 5).
+     `--retries`/`FILMFESTIO_TMDB_RETRIES` (default 5).
   5. Exhausted retries → **no write** (the id is left unfetched, so it
      re-plans next run); counted as a failure; crawl continues.
   6. `401`/`403` → **abort the whole run** (bad key — signal the run task,
@@ -374,9 +374,9 @@ complete.
 
 **Design**
 
-- *Config* — add `FILMFEST_TMDB_RPS_LIMIT` (38), `FILMFEST_TMDB_WORKERS` (24),
-  `FILMFEST_TMDB_RETRIES` (5), `FILMFEST_TMDB_PROGRESS_INTERVAL_SECS` (10; `0` = off),
-  and `FILMFEST_TMDB_CRAWL_LIMIT` (unset = all) — a dev/testing cap on items
+- *Config* — add `FILMFESTIO_TMDB_RPS_LIMIT` (38), `FILMFESTIO_TMDB_WORKERS` (24),
+  `FILMFESTIO_TMDB_RETRIES` (5), `FILMFESTIO_TMDB_PROGRESS_INTERVAL_SECS` (10; `0` = off),
+  and `FILMFESTIO_TMDB_CRAWL_LIMIT` (unset = all) — a dev/testing cap on items
   crawled per run. A per-run `limit` (from the `start-crawl` action) takes
   precedence when present. `TMDB_API_KEY` already required (M1 config).
 - *Orchestration* — `crawl(store, client, key, cfg, requested, limit)
@@ -406,7 +406,7 @@ complete.
 - *Progress* — the pool's `CrawlProgress` snapshot (I5) is surfaced in
   `/api/status` as `progress { done, total, rate, eta, failures }` (the UI
   polls it; reads are WAL-safe). A **time-based log ticker** (a `tokio`
-  interval, `FILMFEST_TMDB_PROGRESS_INTERVAL_SECS`, default 10 s, `0` = off) samples
+  interval, `FILMFESTIO_TMDB_PROGRESS_INTERVAL_SECS`, default 10 s, `0` = off) samples
   the snapshot on each tick and logs
   `crawl in progress: done/total (pct) rate eta ok=N not_found=N failed=N`;
   it stops when the run ends and emits a final summary line at completion.
@@ -445,7 +445,7 @@ in an **out-of-band Valkey** (Linux-Foundation Redis fork) sidecar, that a
 crawl can use **on/off per run**. Two goals: (1) a fully-warm corpus re-crawls
 with **zero TMDB API calls** (deterministic, offline, no key/quota) for
   testing; (2) a warm crawl runs at **local, unpaced speed** (minutes, not
-~9 h). The cache is external to `filmfest.db` and to the process — it does not
+~9 h). The cache is external to `filmfestio.db` and to the process — it does not
 change the M2.12 streaming invariant (the daemon's peak memory is unchanged;
 the corpus lives in Valkey).
 
@@ -453,7 +453,7 @@ the corpus lives in Valkey).
 `src/cache/valkey.rs` (the Valkey impl), `src/tmdb.rs` (a `TmdbSource` trait +
 `TmdbClient::movie_body`), `src/crawl/pool.rs` (generic over `TmdbSource`),
 `src/state.rs` (build the source from mode + limiter), `src/config.rs`
-(`FILMFEST_TMDB_CACHE`, `FILMFEST_TMDB_CACHE_URL`), `src/web/api.rs` (per-run
+(`FILMFESTIO_TMDB_CACHE`, `FILMFESTIO_TMDB_CACHE_URL`), `src/web/api.rs` (per-run
 `cache` on `start-crawl`), `Makefile` (Valkey sidecar targets), tests in
 `tests/tmdb_cache.rs` (reuses the Minotaur fixture + the shared `Stub`).
 
@@ -501,7 +501,7 @@ the corpus lives in Valkey).
     fetched from the API but **not** stored.
   - **miss + `airgapped`** → `Err(TmdbError::NotCached { id })` — a variant the
     pool treats like `NotFound`: no write, no retry, counted `not_cached`.
-- *Modes* — `FILMFEST_TMDB_CACHE` = `off` (default) | `readwrite` |
+- *Modes* — `FILMFESTIO_TMDB_CACHE` = `off` (default) | `readwrite` |
   `readonly` | `airgapped`. Per-run
   override: `start-crawl { "cache": "…" }` takes precedence when present
   (mirrors the existing per-run `limit`). The auto-crawl (first startup) uses
@@ -526,16 +526,16 @@ the corpus lives in Valkey).
 
 **Valkey sidecar (make targets)**
 
-- `cache-up` — `docker run -d --name filmfest-valkey -v filmfest-tmdb-cache:/data -p 6379:6379 valkey/valkey:8 valkey-server --appendonly yes --appendfsync everysec --save "900 1" --maxmemory-policy noeviction`
-- `cache-down` — `docker rm -f filmfest-valkey`
+- `cache-up` — `docker run -d --name filmfestio-valkey -v filmfestio-tmdb-cache:/data -p 6379:6379 valkey/valkey:8 valkey-server --appendonly yes --appendfsync everysec --save "900 1" --maxmemory-policy noeviction`
+- `cache-down` — `docker rm -f filmfestio-valkey`
 - `cache-status` — container state + `redis-cli -h 127.0.0.1 -p 6379 ping` +
   `DBSIZE`
 - `cache-wipe` — `redis-cli -h 127.0.0.1 -p 6379 flushdb` (empties keys; the
-  `filmfest-tmdb-cache` volume + AOF/RDB persist)
+  `filmfestio-tmdb-cache` volume + AOF/RDB persist)
 - `cache` — alias for `cache-status`
-- The daemon reads `FILMFEST_TMDB_CACHE_URL` (default `redis://127.0.0.1:6379/0`).
-  The `filmfest-tmdb-cache` docker volume is data (treated like
-  `filmfest-data/` — not in git).
+- The daemon reads `FILMFESTIO_TMDB_CACHE_URL` (default `redis://127.0.0.1:6379/0`).
+  The `filmfestio-tmdb-cache` docker volume is data (treated like
+  `filmfestio-data/` — not in git).
 
 **Acceptance criteria**
 
@@ -555,7 +555,7 @@ the corpus lives in Valkey).
   decompress + `parse_movie` succeeds; the aggregate cached bytes for a sample
   set < the sum of the raw bodies. *(M2.15)*
 - I7.6 Per-run toggle: `start-crawl { cache: "only" }` uses the cache;
-  `{ cache: "off" }` ignores it; absent field → the `FILMFEST_TMDB_CACHE`
+  `{ cache: "off" }` ignores it; absent field → the `FILMFESTIO_TMDB_CACHE`
   default. *(M2.15)*
 - I7.7 Make targets: `cache-up` → `redis-cli ping` == PONG; `cache-down` →
   container gone; `cache-status` reports; `cache-wipe` empties `DBSIZE`; then

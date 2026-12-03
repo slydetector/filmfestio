@@ -6,7 +6,7 @@ acceptance criteria (ACs). Increment ACs cite the milestone criteria
 (M1.1–M1.16, below) by number — the detail lives only here, not in
 `07_plan.md` (see the duplication rule there).
 
-Shared: crate `filmfest` (lib + thin `main`), latest stable Rust toolchain
+Shared: crate `filmfestio` (lib + thin `main`), latest stable Rust toolchain
 with edition `2024` (set in `Cargo.toml`; `rust-version` pinned to the
 toolchain we develop on), deps from the
 daemon doc §8 (P1 set + `axum`, `flock`). No TMDB API key needed
@@ -21,7 +21,7 @@ docs, re-check its current name and status on crates.io before adopting it.
 
 ## M1 contract (milestone-level)
 
-**Goal:** a running `filmfestd` that owns a SQLite database with the full
+**Goal:** a running `filmfestio` that owns a SQLite database with the full
 final schema, acquires and records the official dated seed, performs the
 seed diff (including deletions), and reports all of it over HTTP —
 end-to-end verifiable without a TMDB API key (key validation starts in M2).
@@ -31,7 +31,7 @@ end-to-end verifiable without a TMDB API key (key validation starts in M2).
 only in the increment designs — this section is a map, not a spec.
 
 **Out of scope (later milestones):** TMDB API calls of any kind, fetch
-workers, token bucket, CDC/scheduler, addon routes, `filmfest-cli`, Docker
+workers, token bucket, CDC/scheduler, addon routes, `filmfestio-cli`, Docker
 image, TLS.
 
 **Milestone acceptance criteria (the contract).** Coarse statements only —
@@ -41,7 +41,7 @@ increment ACs, which cite these by number.
 - M1.1 Build clean: release build, `cargo fmt --check`, clippy `-D
   warnings`, all tests pass.
 - M1.2 Starts with zero configuration (defaults: port 7000,
-  `filmfest-data/`);
+  `filmfestio-data/`);
   `/healthz` → 200 with state + `db:"ok"` within 1 s.
 - M1.3 A second instance on the same data dir is rejected (message names
   the lock file); restart after killing the first succeeds.
@@ -87,20 +87,20 @@ embedded migrations), and serves the addon manifest + `/healthz`.
 
 - *Config model* — `Config { tmdb_api_key: String (required),
   port: u16 (7000), host: String (0.0.0.0), data_dir: PathBuf
-  (filmfest-data/) }`.
+  (filmfestio-data/) }`.
   Env vars only — no config file, no TOML (if one is added later, env
   vars and CLI flags still beat it). Precedence, lowest to highest:
   built-in defaults → env vars → CLI flags (`--port`, `--host` only).
   Env mapping: `TMDB_API_KEY` (required — the daemon is useless without
-  it; a clear error names the variable), `FILMFEST_PORT`,
-  `FILMFEST_HOST`, `FILMFEST_DATA_DIR`.
+  it; a clear error names the variable), `FILMFESTIO_PORT`,
+  `FILMFESTIO_HOST`, `FILMFESTIO_DATA_DIR`.
   Validation reports the first problem with a clear message → exit 2.
   The API key is never logged or echoed in status output (the startup
   debug line prints port/host only).
 - *Logging* — `tracing` + `tracing-subscriber`, **human-readable** lines
   to stdout (the fmt layer's pretty/compact format: timestamp, level,
   target, message — colored in a TTY, no JSON). Level via `RUST_LOG` only,
-  default filter `filmfest=debug` (this crate at debug; dependency crates
+  default filter `filmfestio=debug` (this crate at debug; dependency crates
   silent — their per-query debug lines would drown workload logs). A
   custom `Layer` mirrors
   the same human-readable lines into a `Mutex<VecDeque<String>>` capped at
@@ -132,8 +132,8 @@ embedded migrations), and serves the addon manifest + `/healthz`.
   `tmdb_runs`, `meta_cache` (06 §9), with indexes. Later increments add
   files — the runner needs no changes.
 - *Server* — axum on `host:port`: `GET /` → the addon manifest (id
-  `community.filmfest`, type `movie`, catalog
-  `community.filmfest.festival`); `GET /healthz` →
+  `filmfestio`, type `movie`, catalog
+  `filmfestio.festival`); `GET /healthz` →
   `{status, uptime_secs, pid, version}`. I5 adds catalog/search/log
   routes to the same router.
 - *main* — parse args (clap; `serve` is the default subcommand) →
@@ -157,7 +157,7 @@ embedded migrations), and serves the addon manifest + `/healthz`.
 
 - I1.1 `cargo build --release`, `cargo fmt --check`,
   `cargo clippy -- -D warnings`, `cargo test` all clean. *(M1.1 partial)*
-- I1.2 `TMDB_API_KEY=x filmfestd` starts: creates `filmfest-data/`,
+- I1.2 `TMDB_API_KEY=x filmfestio` starts: creates `filmfestio-data/`,
   applies migrations (idempotent on restart), logs a key-free config
   summary at debug, serves manifest + healthz. With no env at all it
   exits 2 with a message naming `TMDB_API_KEY`.
@@ -189,9 +189,9 @@ run directly on the shared sqlx pool (native async).
 **Design**
 
 - *Init sequence* (`store::init(&Config) -> Store`, async):
-  1. `flock` on `{data_dir}/filmfest.db.lock`, non-blocking; failure →
+  1. `flock` on `{data_dir}/filmfestio.db.lock`, non-blocking; failure →
      error naming the lock path (exit 3).
-  2. Build the sqlx pool (`filmfest.db`; `SqliteConnectOptions` with
+  2. Build the sqlx pool (`filmfestio.db`; `SqliteConnectOptions` with
      `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`,
      `busy_timeout=5000`; `max_connections=8`, `min_connections=1`).
   3. Schema gate: sqlx's migrator applies `migrations/` in order
@@ -202,7 +202,7 @@ run directly on the shared sqlx pool (native async).
   native async sqlx work (transactions via `pool.begin()`); jobs (M1 set):
   - `LoadSeedStream { batches, max }` → one held tx: `DELETE FROM
     tmdb_seed_ids` + streamed insert (5k-row batches over a bounded
-    channel, `max` = FILMFEST_MAX_SEED_RECORDS cap) → commit on
+    channel, `max` = FILMFESTIO_MAX_SEED_RECORDS cap) → commit on
     end-of-stream (the sender drops).
   - `ApplySeedDiff { seed_date, seed_file, row_count, run_started_at }`
     → tx A: `present_in_seed` flip both directions;

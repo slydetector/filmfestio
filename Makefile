@@ -3,9 +3,9 @@
 
 .DEFAULT_GOAL := help
 
-# Data dir to operate on. Honors FILMFEST_DATA_DIR (same as filmfestd),
-# defaulting to filmfest-data/. Override: make resetdb FILMFEST_DATA_DIR=/tmp/x
-DATA_DIR ?= $(if $(FILMFEST_DATA_DIR),$(FILMFEST_DATA_DIR),filmfest-data/)
+# Data dir to operate on. Honors FILMFESTIO_DATA_DIR (same as filmfestio),
+# defaulting to filmfestio-data/. Override: make resetdb FILMFESTIO_DATA_DIR=/tmp/x
+DATA_DIR ?= $(if $(FILMFESTIO_DATA_DIR),$(FILMFESTIO_DATA_DIR),filmfestio-data/)
 
 help: ## Show this help (auto-generated from target comments)
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z0-9_-]+:.*?## / {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -16,12 +16,12 @@ build: ## Build in release mode
 test: ## Run the test suite
 	cargo test
 
-run: ## Run the daemon (filmfestd serve)
+run: ## Run the daemon (filmfestio serve)
 	cargo run --release -- serve
 
-resetdb: ## Reset the database (removes filmfest.db + lock; dir is kept; next run re-seeds)
+resetdb: ## Reset the database (removes filmfestio.db + lock; dir is kept; next run re-seeds)
 	@echo "resetting database in $(DATA_DIR)"
-	rm -f "$(DATA_DIR)/filmfest.db" "$(DATA_DIR)/filmfest.db-wal" "$(DATA_DIR)/filmfest.db-shm" "$(DATA_DIR)/filmfest.db.lock"
+	rm -f "$(DATA_DIR)/filmfestio.db" "$(DATA_DIR)/filmfestio.db-wal" "$(DATA_DIR)/filmfestio.db-shm" "$(DATA_DIR)/filmfestio.db.lock"
 	@echo "done — next 'make run' will re-seed from scratch"
 
 check: ## Increment gate: fmt check + clippy -D warnings + tests
@@ -45,7 +45,7 @@ clean: ## Remove build artifacts
 # crawl.
 CACHE_IMG  ?= valkey/valkey:8-alpine
 CACHE_PORT ?= 6379
-CACHE_NAME ?= filmfest-valkey
+CACHE_NAME ?= filmfestio-valkey
 # Log level: `notice` (default, lifecycle events only) or `debug` (every GET/SET,
 # for watching a crawl fill the cache via `make cache-follow`).
 CACHE_LOGLEVEL ?= notice
@@ -96,3 +96,33 @@ cache-status: ## Show Valkey sidecar status (docker + PING)
 	@docker exec $(CACHE_NAME) redis-cli -p 6379 PING 2>/dev/null | sed 's/^/  /' || echo "  (not running)"
 
 cache: cache-status ## Show Valkey sidecar status (alias)
+
+# --- filmfestio Docker image ---
+# Image name (no tag). Override: make docker-publish IMG=ghcr.io/<you>/filmfestio
+IMG ?= filmfestio
+# Local tag for docker-build / docker-run.
+TAG ?= local
+# Host data dir bind-mounted to /data (absolute path; honors FILMFESTIO_DATA_DIR).
+CONTAINER_DATA_DIR ?= $(abspath $(DATA_DIR))
+
+docker-build: ## Build the filmfestio Docker image locally
+	docker build -t $(IMG):$(TAG) .
+	@echo "built $(IMG):$(TAG)"
+
+docker-run: ## Run the filmfestio image locally (:7000, bind-mounts $(DATA_DIR))
+	docker run --rm -it \
+		--name filmfestio \
+		-p 7000:7000 \
+		-v "$(CONTAINER_DATA_DIR):/data" \
+		-e TMDB_API_KEY \
+		--label service.name=filmfestio \
+		--log-opt labels=service.name \
+		$(IMG):$(TAG)
+
+docker-publish: ## Build + push the filmfestio image (multi-arch amd64/arm64, <sha> + latest)
+	docker buildx build \
+		--platform linux/amd64,linux/arm64 \
+		-t $(IMG):$(shell git rev-parse --short HEAD) \
+		-t $(IMG):latest \
+		--push .
+	@echo "pushed $(IMG):$(shell git rev-parse --short HEAD) + $(IMG):latest"

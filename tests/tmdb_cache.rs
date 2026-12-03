@@ -7,10 +7,10 @@
 mod common;
 
 use common::{Stub, resp};
-use filmfest::cache::{
+use filmfestio::cache::{
     CacheError, CacheMode, CachingSource, MovieCache, zlib_compress, zlib_decompress,
 };
-use filmfest::tmdb::{TmdbClient, TmdbError, TmdbSource};
+use filmfestio::tmdb::{TmdbClient, TmdbError, TmdbSource};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 

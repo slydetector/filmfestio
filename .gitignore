@@ -1,7 +1,8 @@
 /target
 /tmp
-/filmfest-data/
+/filmfestio-data/
 chrome-mcp-profile/
 mitm_mcp_traffic.db
 .env
-filmfest.env
+filmfestio.env
+TODO.md

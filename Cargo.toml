@@ -1,11 +1,11 @@
 [package]
-name = "filmfest"
+name = "filmfestio"
 version = "0.1.0"
 edition = "2024"
-description = "FilmFest catalog daemon for AIOStreams (M1)"
+description = "FilmFestio catalog daemon for AIOStreams (M1)"
 
 [[bin]]
-name = "filmfestd"
+name = "filmfestio"
 path = "src/main.rs"
 
 [dependencies]

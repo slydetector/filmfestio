@@ -12,12 +12,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{Stub, gz_bytes, resp, seed_rows};
 
-use filmfest::config::Config;
-use filmfest::state::{CrawlConfig, Daemon, Mode};
-use filmfest::store::Store;
-use filmfest::tmdb::TmdbClient;
-use filmfest::web::AppState;
-use filmfest::web::router;
+use filmfestio::config::Config;
+use filmfestio::state::{CrawlConfig, Daemon, Mode};
+use filmfestio::store::Store;
+use filmfestio::tmdb::TmdbClient;
+use filmfestio::web::AppState;
+use filmfestio::web::router;
 use jiff::civil::Date;
 use serde_json::Value;
 use tower::util::ServiceExt;
@@ -46,7 +46,7 @@ async fn make_app(dir: &Path, seed_base: String) -> AppState {
         cache_url: None,
     };
     let daemon = Daemon::new(Arc::new(store), seed_base, tmdb, crawl, Duration::ZERO);
-    AppState::new(daemon, filmfest::log::init(), Arc::new(cfg))
+    AppState::new(daemon, filmfestio::log::init(), Arc::new(cfg))
 }
 
 async fn get(app: &AppState, uri: &str) -> (StatusCode, Value) {
@@ -269,12 +269,12 @@ async fn ui_index_and_manifest() {
         .await
         .unwrap();
     let html = String::from_utf8_lossy(&body);
-    assert!(html.contains("filmfestd"));
+    assert!(html.contains("filmfestio"));
     assert!(html.contains("/api/status"));
 
     let (st, v) = get(&app, "/manifest.json").await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(v["id"], "community.filmfest");
+    assert_eq!(v["id"], "filmfestio");
     assert_eq!(v["types"][0], "movie");
 }
 

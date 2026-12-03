@@ -7,14 +7,14 @@ the detail lives only here, not in `07_plan.md` (see the duplication rule there)
 The design is `05_phase2_cdc_design.md` (rewritten 2026-11-18): **Option B —
 unconditional full re-fetch** of every changed id.
 
-Shared: crate `filmfest`, edition `2024`, deps already present (M2). **No new
+Shared: crate `filmfestio`, edition `2024`, deps already present (M2). **No new
 crates** — CDC reuses `reqwest`, `sqlx`, `jiff`, `tokio`, `governor`, `redis`.
 **No schema change** — `app_state.cdc_*` and `tmdb_runs` (`window_start/end`,
 `deletions`, `deleted_ids`) are already in `migrations/0001_init.sql`.
 
 ## M3 contract (milestone-level)
 
-**Goal:** `filmfestd` keeps the mirror current between re-seeds, using TMDB's
+**Goal:** `filmfestio` keeps the mirror current between re-seeds, using TMDB's
 change-data-capture endpoints. Daily, idempotent, self-healing (day-by-day
 catch-up works for years — verified retention ≥ 4 years), catches deletions
 (404 → delete), and needs **no full re-seed**. Built entirely on Phase 1/2
@@ -80,7 +80,7 @@ operational detail lives in the increment ACs, which cite these by number.
   `window_start`/`window_end`, `ids`, `upserts`, `deletions`, `deleted_ids`,
   `not_found`, `failures`, `duration_ms`, `detail`; `app_state.cdc_*` rollups
   set on success.
-- M3.8 The scheduler fires daily at `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY`
+- M3.8 The scheduler fires daily at `FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY`
   (default `30m`) — a delay after UTC midnight (18:00 CST). A missed fire just
   widens the catch-up window (day-by-day); firing more often is safe
   (idempotent).
@@ -169,13 +169,13 @@ refactor that I2 builds on. Done *before* I2.
 **The new model** (the mode is **derived** — pipeline + URL presence — not
 configured):
 
-| `FILMFEST_TMDB_CACHE_URL` | Crawl | CDC |
+| `FILMFESTIO_TMDB_CACHE_URL` | Crawl | CDC |
 |---|---|---|
 | **absent** | API directly | API directly (no self-heal) |
 | **present** | `readwrite` | `Refresh` (I2) |
 
 **Files:** `src/cache/mod.rs` (`CacheMode` → `readwrite` only), `src/config.rs`
-(drop `FILMFEST_TMDB_CACHE`/`cache_mode`; `cache_url` is the toggle),
+(drop `FILMFESTIO_TMDB_CACHE`/`cache_mode`; `cache_url` is the toggle),
 `src/state.rs` (`build_source` derives the mode + connects the cache only when
 the URL is set), `src/tmdb.rs` (drop `NotCached`), `src/crawl/pool.rs` (drop the
 `NotCached`→`not_found` mapping).
@@ -186,8 +186,8 @@ the URL is set), `src/tmdb.rs` (drop `NotCached`), `src/crawl/pool.rs` (drop the
 is no longer an enum value — it's `cache: None`. When `cache` is `None`,
 `readwrite` degenerates to plain API (no read/store). `parse` accepts only
 `readwrite` (the default); `refresh` is added in I2.
-- *Config* — drop `FILMFEST_TMDB_CACHE` and `cache_mode`. The presence of
-  `FILMFEST_TMDB_CACHE_URL` is the on/off toggle (`cache_url: Option<String>`).
+- *Config* — drop `FILMFESTIO_TMDB_CACHE` and `cache_mode`. The presence of
+  `FILMFESTIO_TMDB_CACHE_URL` is the on/off toggle (`cache_url: Option<String>`).
 - *`build_source`* — derives the mode from the pipeline (crawl→`readwrite`;
 cdc→`refresh`, once I2 lands) and connects the cache only when the URL is set.
 - *`NotCached`* — removed (it was `airgapped`-only); the crawl's `not_found`
@@ -198,7 +198,7 @@ counter counts real 404s only.
 
 **Acceptance criteria**
 
-- I2.0.1 `FILMFEST_TMDB_CACHE` removed; `cache_url` is the toggle; a run with
+- I2.0.1 `FILMFESTIO_TMDB_CACHE` removed; `cache_url` is the toggle; a run with
   the URL absent uses no cache (plain API). *(M3.1)*
 - I2.0.2 `readwrite` regression: a hit serves from the cache (zero API call),
   a miss fetches + stores. *(M3.3)*
@@ -233,7 +233,7 @@ No pipeline wiring yet.
   is paced; there is never a cache read to skip). The mode is the fixed CDC
   mode (not a per-run choice).
 - *`MovieCache::delete`* — `async fn delete(&self, id: i64) -> Result<(),
-  CacheError>`; the Valkey impl is `DEL filmfest:movie:{id}` (the existing key
+  CacheError>`; the Valkey impl is `DEL filmfestio:movie:{id}` (the existing key
   scheme). A `DEL` of an absent key is a no-op.
 - *`WriteJob::DeleteMovie { id, reply }`* + handler: `DELETE FROM tmdb_movies
   WHERE id=?` (cascades to `tmdb_releases`); reply the rows deleted (0 or 1).
@@ -299,7 +299,7 @@ completed (non-aborted) run. M3's correctness core.
   cursor unchanged → the next run re-enumerates the same window (idempotent
   upserts + idempotent deletes).
 - *Progress* — the pool's `CrawlProgress` now carries `deletions`; the time-based
-  log ticker (reused from M2, `FILMFEST_TMDB_PROGRESS_INTERVAL_SECS`) samples
+  log ticker (reused from M2, `FILMFESTIO_TMDB_PROGRESS_INTERVAL_SECS`) samples
   `done/total (pct) rate eta upserts=N deletions=N failed=N` and a final summary
   line. `not_found` is unused in CDC (a 404 is a deletion); it stays in the
   struct for the crawl.
@@ -323,12 +323,12 @@ completed (non-aborted) run. M3's correctness core.
 ## I4 — Scheduler, `Mode::Cdc`, config, and web surface
 
 **Purpose:** the daemon integration: the daily scheduler, the `Mode::Cdc` state
-(single-flight), the `FILMFEST_CDC_*` config keys, and the API/UI surface. M3
+(single-flight), the `FILMFESTIO_CDC_*` config keys, and the API/UI surface. M3
 complete.
 
 **Files:** `src/state.rs` (`Mode::Cdc` + `begin_cdc`/`end_cdc` + `spawn_cdc` +
 the scheduler task), `src/config.rs` (the
-`FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` env key), `src/web/api.rs`
+`FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY` env key), `src/web/api.rs`
 (`force-cdc` + the cdc block in `/api/status`), `src/web/ui.rs` (the cdc block in the
 dashboard), `src/main.rs` (spawn the always-on scheduler).
 
@@ -338,13 +338,13 @@ dashboard), `src/main.rs` (spawn the always-on scheduler).
   Steady→Cdc→Steady; single-flight (a second `force-cdc` while Cdc, or a
   scheduler fire while Cdc, → 409 / skipped). Paused blocks a new cdc.
   `begin_cdc` is the atomic Steady→Cdc (mirrors `begin_crawl`).
-- *Config* — `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` (default `30m` — human-friendly
+- *Config* — `FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY` (default `30m` — human-friendly
   duration: `30m`, `2h30m`, …; `0 ≤ d < 24h`), parsed + validated in
   `Config::from_env`. The re-fetch reuses the crawl's TMDB client + workers
-  (single-flight, so they share `FILMFEST_TMDB_RPS_LIMIT` / `FILMFEST_TMDB_WORKERS`)
+  (single-flight, so they share `FILMFESTIO_TMDB_RPS_LIMIT` / `FILMFESTIO_TMDB_WORKERS`)
   — no separate CDC rate/workers.
 - *Scheduler* — `main` always spawns a `tokio` task (a sleep loop to the next
-  UTC-midnight + `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY` fire) that attempts a cdc run:
+  UTC-midnight + `FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY` fire) that attempts a cdc run:
   `begin_cdc` → on `Err(current)` skip the fire (already Cdc/Paused) → on `Ok`,
   `run_cdc` (I3) → `end_cdc`. A pre-crawl fire is a `NoCursor` no-op. A missed
   fire is not special-cased — the next fire's enumerator just widens the
@@ -371,8 +371,8 @@ dashboard), `src/main.rs` (spawn the always-on scheduler).
   and the last cdc run summary (at/status/ids/upserts/deletions). *(M3.9)*
 - I4.4 `/api/runs?kind=cdc` returns the cdc run rows (and excludes crawl/seed
   rows). *(M3.9)*
-- I4.5 Config: all four `FILMFEST_CDC_*` keys parse with their defaults; a bad
-  value (e.g. `FILMFEST_CDC_POST_MIDNIGHT_UTC_DELAY=25h0m`) → a clear parse
+- I4.5 Config: all four `FILMFESTIO_CDC_*` keys parse with their defaults; a bad
+  value (e.g. `FILMFESTIO_CDC_POST_MIDNIGHT_UTC_DELAY=25h0m`) → a clear parse
   error. *(M3.1)*
 - I4.6 Full M3 pass: every M3 criterion in `07_plan.md` re-verified end-to-end
   (README lists the exact command per criterion). *(M3.11)*

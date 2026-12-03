@@ -17,7 +17,7 @@ use std::sync::Arc;
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter as GovRateLimiter};
 
 /// Production rate: 38 rps — a hair under TMDB's ~40 rps free-plan ceiling.
-/// Overridden by `FILMFEST_TMDB_RPS_LIMIT` (config wiring).
+/// Overridden by `FILMFESTIO_TMDB_RPS_LIMIT` (config wiring).
 pub const DEFAULT_RPS: u32 = 38;
 /// Burst capacity: 50 — an initial burst of up to 50 requests before pacing
 /// engages.

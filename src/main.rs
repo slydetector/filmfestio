@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use filmfest::{config, log, ratelimit, seed, shutdown, state, store, tmdb, web};
+use filmfestio::{config, log, ratelimit, seed, shutdown, state, store, tmdb, web};
 
 #[tokio::main]
 async fn main() {
@@ -18,7 +18,7 @@ async fn main() {
     let mut cfg = match config::Config::from_env() {
         Ok(cfg) => cfg,
         Err(e) => {
-            eprintln!("filmfestd: {e}");
+            eprintln!("filmfestio: {e}");
             std::process::exit(2);
         }
     };

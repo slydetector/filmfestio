@@ -8,10 +8,10 @@
 mod common;
 
 use common::{Stub, resp};
-use filmfest::config::Config;
-use filmfest::state::{CdcRunError, CrawlConfig, Daemon};
-use filmfest::store::Store;
-use filmfest::tmdb::TmdbClient;
+use filmfestio::config::Config;
+use filmfestio::state::{CdcRunError, CrawlConfig, Daemon};
+use filmfestio::store::Store;
+use filmfestio::tmdb::TmdbClient;
 use jiff::tz::TimeZone;
 use jiff::{Span, Timestamp};
 use std::sync::Arc;

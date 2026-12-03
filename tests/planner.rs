@@ -2,9 +2,9 @@
 //! first run = all seed ids, partial corpus = only unfetched, ordering by
 //! popularity, and `limit`/`dry-run` bounds.
 
-use filmfest::config::Config;
-use filmfest::crawl::planner::{self, PlanOptions};
-use filmfest::store::Store;
+use filmfestio::config::Config;
+use filmfestio::crawl::planner::{self, PlanOptions};
+use filmfestio::store::Store;
 
 fn test_cfg(dir: &std::path::Path) -> Config {
     Config {

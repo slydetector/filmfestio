@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Stub, resp};
-use filmfest::seed::acquire::{self, DateOutcome, DownloadOpts};
+use filmfestio::seed::acquire::{self, DateOutcome, DownloadOpts};
 use jiff::civil::Date;
 
 fn d(y: i16, m: i8, day: i8) -> Date {
@@ -21,7 +21,7 @@ fn path_for(date: &Date) -> String {
 async fn date_fallback_403_then_200() {
     let stub = Stub::spawn().await;
     let today = d(2026, 11, 15);
-    let plan = filmfest::seed::dates::plan_dates(None, today);
+    let plan = filmfestio::seed::dates::plan_dates(None, today);
     stub.set(&path_for(&plan[0]), vec![resp(403, b"")]).await;
     stub.set(&path_for(&plan[1]), vec![resp(200, b"ok-seed")])
         .await;
@@ -56,7 +56,7 @@ async fn date_fallback_403_then_200() {
 async fn retries_500_500_200_records_attempts() {
     let stub = Stub::spawn().await;
     let today = d(2026, 11, 15);
-    let plan = filmfest::seed::dates::plan_dates(None, today);
+    let plan = filmfestio::seed::dates::plan_dates(None, today);
     stub.set(
         &path_for(&plan[0]),
         vec![resp(500, b""), resp(500, b""), resp(200, b"seed-data")],
@@ -82,7 +82,7 @@ async fn retries_500_500_200_records_attempts() {
 async fn exhausts_all_dates() {
     let stub = Stub::spawn().await;
     let today = d(2026, 11, 15);
-    let plan: Vec<_> = filmfest::seed::dates::plan_dates(None, today)[..5].to_vec();
+    let plan: Vec<_> = filmfestio::seed::dates::plan_dates(None, today)[..5].to_vec();
     for date in &plan {
         stub.set(&path_for(date), vec![resp(404, b"")]).await;
     }

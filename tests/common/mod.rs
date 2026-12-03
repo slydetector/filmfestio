@@ -10,8 +10,8 @@ use std::net::SocketAddr;
 /// (app_state seed columns + tmdb_seed_ids + a tmdb_runs row). Used by
 /// the web API tests to pre-seed.
 #[allow(dead_code)]
-pub async fn seed_rows(store: &filmfest::store::Store, date: jiff::civil::Date, rows: &[i64]) {
-    use filmfest::store::writer::{SeedRow, WriteJob};
+pub async fn seed_rows(store: &filmfestio::store::Store, date: jiff::civil::Date, rows: &[i64]) {
+    use filmfestio::store::writer::{SeedRow, WriteJob};
     let seed_date = date.strftime("%Y-%m-%d").to_string();
     let seed_file = date.strftime("movie_ids_%m_%d_%Y.json.gz").to_string();
     let started = jiff::Timestamp::now();

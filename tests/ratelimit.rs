@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use filmfest::ratelimit::RateLimiter;
+use filmfestio::ratelimit::RateLimiter;
 
 /// Fast path: the initial burst is granted without sleeping. 20 tokens
 /// at a 100/s bucket would take ~0ms; if each token were paced (10ms) this
