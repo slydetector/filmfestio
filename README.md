@@ -23,7 +23,7 @@ Env vars: `TMDB_API_KEY` (required), `FILMFESTIO_PORT` (7000), `FILMFESTIO_HOST`
 ```sh
 make docker-build                                  # build filmfestio:local
 TMDB_API_KEY=<key> make docker-run                 # run on :7000, data in filmfestio-data/
-make docker-publish IMG=ghcr.io/<you>/filmfestio    # multi-arch push (<sha> + latest)
+make docker-publish IMG=ghcr.io/<you>/filmfestio    # push amd64 (<sha> + latest)
 ```
 
 `debian:bookworm-slim` + the `filmfestio` binary (UI assets are embedded in it).

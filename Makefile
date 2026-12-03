@@ -119,9 +119,9 @@ docker-run: ## Run the filmfestio image locally (:7000, bind-mounts $(DATA_DIR))
 		--log-opt labels=service.name \
 		$(IMG):$(TAG)
 
-docker-publish: ## Build + push the filmfestio image (multi-arch amd64/arm64, <sha> + latest)
+docker-publish: ## Build + push the filmfestio image (amd64, <sha> + latest)
 	docker buildx build \
-		--platform linux/amd64,linux/arm64 \
+		--platform linux/amd64 \
 		-t $(IMG):$(shell git rev-parse --short HEAD) \
 		-t $(IMG):latest \
 		--push .
