@@ -79,3 +79,14 @@ pub async fn logo() -> impl IntoResponse {
         include_bytes!("../../assets/logo.png"),
     )
 }
+
+/// The TMDB attribution logo (an embedded SVG, served at `/tmdb-logo.svg`).
+pub async fn tmdb_logo() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("image/svg+xml"),
+        )],
+        include_bytes!("../../assets/tmdb-logo.svg"),
+    )
+}

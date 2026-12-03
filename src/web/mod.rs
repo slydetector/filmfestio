@@ -101,6 +101,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(ui::index))
         .route("/manifest.json", get(ui::manifest))
         .route("/logo.png", get(ui::logo))
+        .route("/tmdb-logo.svg", get(ui::tmdb_logo))
         .route("/configure", get(ui::configure))
         .route("/catalog/movie/{*path}", get(catalog::catalog))
         // Per-user config: the `/{token}/` prefix is a short token (the
