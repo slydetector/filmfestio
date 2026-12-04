@@ -41,6 +41,12 @@ and you slice it your way.
 - **Search** across the festival notes (full-text).
 - **A web UI** that shows the daily ingest from TMDB which keeps festival data fresh.
 
+<p align="center">
+  <img src="assets/filmfestio_configure.png" alt="filmfestio configure page" width="700">
+</p>
+
+<p align="center"><em>The configure page: curate shelves, manage the catalog, and watch the daily ingest.</em></p>
+
 ---
 
 ## 📦 Install
