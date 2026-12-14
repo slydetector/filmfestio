@@ -13,7 +13,8 @@ use tracing::Subscriber;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::{
     FmtContext,
-    format::{Format, FormatEvent, Writer},
+    format::{Format, FormatEvent, Full, Writer},
+    time::ChronoLocal,
 };
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::registry::{LookupSpan, Registry};
@@ -33,6 +34,7 @@ pub fn ring(ring: &Ring, n: usize) -> Vec<String> {
 
 struct Tee {
     ring: Ring,
+    fmt: Format<Full, ChronoLocal>,
 }
 
 impl<S, N> FormatEvent<S, N> for Tee
@@ -46,15 +48,13 @@ where
         writer: Writer<'_>,
         event: &tracing::Event<'_>,
     ) -> std::fmt::Result {
-        let fmt = Format::default();
-
         // Render the line into a buffer so we can mirror it into the ring.
         // The default format appends a trailing newline; strip it so each
         // ring entry is a clean line (`/api/log` joins them with `\n` in the
         // UI — keeping the trailing `\n` here would double-space every line).
         let mut s = String::new();
         let sw = Writer::new(&mut s);
-        fmt.format_event(ctx, sw, event)?;
+        self.fmt.format_event(ctx, sw, event)?;
         let s = s.trim_end_matches('\n');
         if !s.is_empty() {
             let mut r = self.ring.lock().unwrap();
@@ -65,9 +65,9 @@ where
         }
 
         // ...and to stdout. Rendering again (rather than reusing `s`) lets the
-        // default format apply ANSI colors to a terminal — a string buffer
+        // format apply ANSI colors to a terminal — a string buffer
         // reports `is_ansi() = false`, so `s` is always clean for the ring.
-        fmt.format_event(ctx, writer, event)?;
+        self.fmt.format_event(ctx, writer, event)?;
         Ok(())
     }
 }
@@ -80,8 +80,9 @@ pub fn init() -> Ring {
         let filter = EnvFilter::try_from_env("RUST_LOG")
             .unwrap_or_else(|_| EnvFilter::new("filmfestio=debug"));
         let ansi = std::io::stdout().is_terminal();
+        let fmt = Format::default().with_timer(ChronoLocal::new("%Y-%m-%d %H:%M:%S.%3f".into()));
         let layer = tracing_subscriber::fmt::layer::<Registry>()
-            .event_format(Tee { ring: ring2 })
+            .event_format(Tee { ring: ring2, fmt })
             .with_ansi(ansi);
         tracing_subscriber::registry()
             .with(layer)

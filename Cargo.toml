@@ -28,7 +28,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 tokio-util = { version = "0.7.20", default-features = false, features = ["codec", "io", "rt"] }
 tower-http = { version = "0.7.1", features = ["cors", "trace", "compression-full"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "ansi"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "ansi", "chrono"] }
 
 [dev-dependencies]
 tempfile = "3"
