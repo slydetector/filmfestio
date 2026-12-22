@@ -538,6 +538,21 @@ impl Daemon {
                 }
             };
 
+        // A day that hit TMDB's page cap dropped its tail (data loss). Log it at
+        // ERROR with gory detail — right after enumeration (before the long
+        // crawl) so it's visible immediately. The cursor still advances.
+        for t in &enum_res.truncated_days {
+            tracing::error!(
+                day = %t.day,
+                total_results = t.total_results,
+                pages_fetched = t.pages_fetched,
+                items_fetched = t.items_fetched,
+                est_lost = t.est_lost,
+                unique_ids_got = t.unique_ids_got,
+                "cdc data loss: TMDB /movie/changes page cap hit — changes past the cap are dropped until a re-crawl"
+            );
+        }
+
         let progress = Arc::new(CrawlProgress::new(enum_res.total as u64));
         *self.current_progress.write().unwrap() = Some(progress.clone());
         let ticker = self.spawn_ticker(progress.clone(), cache_stats.clone(), "cdc");
@@ -574,19 +589,6 @@ impl Daemon {
             aborted,
             truncated_days: enum_res.truncated_days.clone(),
         };
-        // A day that hit TMDB's page cap dropped its tail (data loss). Log it at
-        // ERROR with gory detail; the cursor still advances so we're not stuck.
-        for t in &enum_res.truncated_days {
-            tracing::error!(
-                day = %t.day,
-                total_results = t.total_results,
-                pages_fetched = t.pages_fetched,
-                items_fetched = t.items_fetched,
-                est_lost = t.est_lost,
-                unique_ids_got = t.unique_ids_got,
-                "cdc data loss: TMDB /movie/changes page cap hit — changes past the cap are dropped until a re-crawl"
-            );
-        }
         let run_err = res.map_err(CdcRunError::Run);
 
         tracing::info!(
