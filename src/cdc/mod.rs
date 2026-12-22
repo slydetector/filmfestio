@@ -42,6 +42,26 @@ pub struct EnumResult {
     pub window_start_utc: String,
     /// The last day in the window (`end_day_utc`).
     pub window_end_utc: String,
+    /// Days whose change list hit TMDB's page cap (data loss, logged by the caller).
+    pub truncated_days: Vec<DayTruncation>,
+}
+
+/// A day whose change list hit TMDB's page cap — the changes past the cap are
+/// dropped (data loss). Logged at ERROR and recorded in the run's detail JSON.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DayTruncation {
+    /// The UTC day (`YYYY-MM-DD`).
+    pub day: String,
+    /// TMDB's reported `total_results` for the day.
+    pub total_results: u32,
+    /// List pages fetched (the cap, e.g. 1000).
+    pub pages_fetched: u32,
+    /// `pages_fetched * 100` — items fetched.
+    pub items_fetched: u32,
+    /// `total_results - items_fetched` — estimated items dropped.
+    pub est_lost: u32,
+    /// Unique movie ids fetched for this day.
+    pub unique_ids_got: u32,
 }
 
 /// The single source for a completed CDC run's run row, logs, and API response
@@ -67,6 +87,8 @@ pub struct CdcReport {
     pub duration_ms: i64,
     /// `true` when the run aborted (bad key / run error) before completion.
     pub aborted: bool,
+    /// Days whose change list hit TMDB's page cap (data loss).
+    pub truncated_days: Vec<DayTruncation>,
 }
 
 /// Enumerator options.
@@ -137,6 +159,7 @@ pub async fn enumerate(
     let mut ids: Vec<i64> = Vec::new();
     let mut seen: HashSet<i64> = HashSet::new();
     let mut pages: u32 = 0;
+    let mut truncated_days: Vec<DayTruncation> = Vec::new();
     let mut done = false;
 
     let mut day = start + Span::new().days(1);
@@ -144,6 +167,19 @@ pub async fn enumerate(
         let day_str = day.to_string();
         let day_changes = client.changed_ids_for_day(&day_str).await?;
         pages += day_changes.pages;
+        // A day that hit TMDB's page cap is truncated (data loss) — record it
+        // so the run can log the loss at ERROR and still advance the cursor.
+        if day_changes.truncated {
+            let items_fetched = day_changes.pages * 100;
+            truncated_days.push(DayTruncation {
+                day: day_str.clone(),
+                total_results: day_changes.total_results,
+                pages_fetched: day_changes.pages,
+                items_fetched,
+                est_lost: day_changes.total_results.saturating_sub(items_fetched),
+                unique_ids_got: day_changes.ids.len() as u32,
+            });
+        }
         for id in day_changes.ids {
             if seen.insert(id) {
                 ids.push(id);
@@ -164,6 +200,7 @@ pub async fn enumerate(
         window_start_utc,
         window_end_utc,
         ids,
+        truncated_days,
     })
 }
 

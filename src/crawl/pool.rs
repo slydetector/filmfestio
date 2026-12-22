@@ -259,11 +259,11 @@ async fn fetch_and_write<S: TmdbSource>(
             return Ok(());
         }
         // 401/403: bad key — abort the whole run.
-        Err(TmdbError::Auth { status }) => {
+        Err(TmdbError::Auth { status, ex }) => {
             progress.bump_done_only();
             abort.flag.store(true, Ordering::Relaxed);
             *abort.reason.lock().unwrap() = Some(format!("bad TMDB API key (HTTP {status})"));
-            return Err(TmdbError::Auth { status });
+            return Err(TmdbError::Auth { status, ex });
         }
         // Cancelled (SIGINT mid-fetch): skip, no tally — the id stays unfetched.
         Err(TmdbError::Cancelled) => return Ok(()),
@@ -315,8 +315,8 @@ async fn fetch_with_retry<S: TmdbSource>(
         };
         match result {
             Ok(p) => return Ok(p),
-            Err(TmdbError::NotFound { .. }) => return Err(TmdbError::NotFound { id }),
-            Err(TmdbError::Auth { status }) => return Err(TmdbError::Auth { status }),
+            Err(TmdbError::NotFound { ex, .. }) => return Err(TmdbError::NotFound { id, ex }),
+            Err(TmdbError::Auth { status, ex }) => return Err(TmdbError::Auth { status, ex }),
             Err(e) => {
                 attempt += 1;
                 if attempt > cfg.retries {
@@ -329,6 +329,7 @@ async fn fetch_with_retry<S: TmdbSource>(
                     // Server's advised wait (already capped at 60 s by the client).
                     TmdbError::RateLimited {
                         retry_after: Some(d),
+                        ..
                     } => *d,
                     // No advice (or non-429) → exponential backoff + 25% jitter.
                     _ => backoff_delay(cfg.backoff_base, attempt)

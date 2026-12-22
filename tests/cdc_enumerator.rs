@@ -120,7 +120,7 @@ async fn changed_ids_range_too_wide_is_invalidrange() {
     stub.set(&changes_path("2026-11-17", 1), vec![resp(422, b"{}")])
         .await;
     let e = c.changed_ids_for_day("2026-11-17").await.unwrap_err();
-    assert!(matches!(e, TmdbError::InvalidRange), "got {e:?}");
+    assert!(matches!(e, TmdbError::InvalidRange { .. }), "got {e:?}");
 }
 
 /// I1.4 — `limit` caps the final list; the enumerator only ever calls

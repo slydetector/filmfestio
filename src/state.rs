@@ -528,6 +528,11 @@ impl Daemon {
             match cdc::enumerate(&self.tmdb, &cdc_processed_through, &end_day_utc, opts).await {
                 Ok(r) => r,
                 Err(e) => {
+                    // Log the full TMDB request/response (if it's an HTTP error)
+                    // so the failure is self-diagnosing, then summarize.
+                    if let cdc::EnumError::Tmdb(t) = &e {
+                        t.log_error("cdc enumeration");
+                    }
                     self.finish_cdc_failed(started).await;
                     return Err(CdcRunError::Enum(e.to_string()));
                 }
@@ -567,7 +572,21 @@ impl Daemon {
             failures: progress.failed() as i64,
             duration_ms: (Timestamp::now() - started).as_millis() as i64,
             aborted,
+            truncated_days: enum_res.truncated_days.clone(),
         };
+        // A day that hit TMDB's page cap dropped its tail (data loss). Log it at
+        // ERROR with gory detail; the cursor still advances so we're not stuck.
+        for t in &enum_res.truncated_days {
+            tracing::error!(
+                day = %t.day,
+                total_results = t.total_results,
+                pages_fetched = t.pages_fetched,
+                items_fetched = t.items_fetched,
+                est_lost = t.est_lost,
+                unique_ids_got = t.unique_ids_got,
+                "cdc data loss: TMDB /movie/changes page cap hit — changes past the cap are dropped until a re-crawl"
+            );
+        }
         let run_err = res.map_err(CdcRunError::Run);
 
         tracing::info!(
@@ -610,6 +629,7 @@ impl Daemon {
             "workers": self.crawl.workers,
             "cache_on": self.crawl.cache_url.is_some(),
             "aborted": report.aborted,
+            "truncated_days": report.truncated_days,
         })
         .to_string();
         let fin = Timestamp::now();
@@ -683,6 +703,7 @@ impl Daemon {
             failures: 0,
             duration_ms: (Timestamp::now() - started).as_millis() as i64,
             aborted: true,
+            truncated_days: Vec::new(),
         };
         self.record_cdc(started, &report, true).await;
     }

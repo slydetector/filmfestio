@@ -81,7 +81,7 @@ async fn http_status_maps_to_typed_error() {
     stub.set(MOVIE_PATH, vec![resp(404, b"{}")]).await;
     assert!(matches!(
         c.movie(848700).await,
-        Err(TmdbError::NotFound { id: 848700 })
+        Err(TmdbError::NotFound { id: 848700, .. })
     ));
 
     stub.set(MOVIE_PATH, vec![resp(401, b"{}")]).await;
@@ -92,7 +92,7 @@ async fn http_status_maps_to_typed_error() {
     stub.set(MOVIE_PATH, vec![resp(500, b"{}")]).await;
     assert!(matches!(
         c.movie(848700).await,
-        Err(TmdbError::Server { status: 500 })
+        Err(TmdbError::Server { status: 500, .. })
     ));
 }
 
@@ -118,7 +118,7 @@ async fn validate_key_200_ok_and_401_auth() {
     stub.set(CONFIG_PATH, vec![resp(401, b"{}")]).await;
     assert!(matches!(
         c.validate_key().await.unwrap_err(),
-        TmdbError::Auth { status: 401 }
+        TmdbError::Auth { status: 401, .. }
     ));
 }
 
@@ -138,9 +138,100 @@ async fn rate_limited_429_extracts_retry_after() {
     )
     .await;
     match c.movie(848700).await.unwrap_err() {
-        TmdbError::RateLimited { retry_after } => {
+        TmdbError::RateLimited { retry_after, .. } => {
             assert_eq!(retry_after, Some(Duration::from_secs(10)));
         }
         other => panic!("expected RateLimited, got {other:?}"),
     }
+}
+
+/// A `/movie/changes` page: `total_pages`/`total_results` + `ids`.
+fn changes_page(total_pages: i32, total_results: i32, ids: &[i64]) -> String {
+    let results: Vec<String> = ids.iter().map(|id| format!("{{\"id\":{id}}}")).collect();
+    format!(
+        "{{\"total_pages\":{total_pages},\"total_results\":{total_results},\"results\":[{}]}}",
+        results.join(",")
+    )
+}
+
+/// The exact path the client requests for a day's page.
+fn changes_path(day: &str, page: u32) -> String {
+    format!(
+        "/movie/changes?language=en-US&include_image_language=null&start_date={day}&end_date={day}&page={page}&api_key=k"
+    )
+}
+
+#[tokio::test]
+async fn changed_ids_for_day_truncates_on_invalid_page() {
+    let stub = Stub::spawn().await;
+    let c = TmdbClient::with_base(&format!("http://{}", stub.addr), "k");
+    let day = "2026-12-20";
+    stub.set(
+        &changes_path(day, 1),
+        vec![resp(
+            200,
+            changes_page(5, 500, &(1..101).collect::<Vec<_>>()).as_bytes(),
+        )],
+    )
+    .await;
+    stub.set(
+        &changes_path(day, 2),
+        vec![resp(
+            200,
+            changes_page(5, 500, &(101..201).collect::<Vec<_>>()).as_bytes(),
+        )],
+    )
+    .await;
+    // Page 3: the cap — TMDB 400s with status_code 22 ("Invalid page").
+    stub.set(
+        &changes_path(day, 3),
+        vec![resp(
+            400,
+            br#"{"status_code":22,"status_message":"Invalid page: max at 500"}"#,
+        )],
+    )
+    .await;
+
+    let r = c.changed_ids_for_day(day).await.unwrap();
+    assert!(r.truncated, "expected the day to be truncated");
+    assert_eq!(r.pages, 2);
+    assert_eq!(r.total_pages, 5);
+    assert_eq!(r.total_results, 500);
+    assert_eq!(r.ids.len(), 200);
+}
+
+#[tokio::test]
+async fn changed_ids_for_day_real_400_carries_exchange() {
+    let stub = Stub::spawn().await;
+    let c = TmdbClient::with_base(&format!("http://{}", stub.addr), "k");
+    let day = "2026-12-20";
+    // A real 400 (bad date, status_code 23) on page 1 → not the cap → Err with the exchange.
+    stub.set(
+        &changes_path(day, 1),
+        vec![resp(
+            400,
+            br#"{"status_code":23,"status_message":"Invalid date"}"#,
+        )],
+    )
+    .await;
+
+    let err = c.changed_ids_for_day(day).await.unwrap_err();
+    let ex = err.exchange().expect("expected an exchange on the 400");
+    assert_eq!(ex.status, 400);
+    assert_eq!(ex.method, "GET");
+    assert!(
+        ex.url.contains("api_key=***"),
+        "api_key should be masked: {}",
+        ex.url
+    );
+    assert!(
+        ex.url.contains("page=1"),
+        "url should include the page: {}",
+        ex.url
+    );
+    assert!(
+        ex.body.contains("Invalid date"),
+        "body should be retained: {}",
+        ex.body
+    );
 }

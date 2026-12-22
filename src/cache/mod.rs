@@ -164,11 +164,11 @@ impl<C: MovieCache + Send + Sync + 'static> TmdbSource for CachingSource<C> {
                     Ok(b) => b,
                     // 404: the movie is gone → drop the stale entry (self-heal),
                     // then propagate so the pool deletes the DB row.
-                    Err(TmdbError::NotFound { .. }) => {
+                    Err(TmdbError::NotFound { ex, .. }) => {
                         if let Some(cache) = &self.cache {
                             let _ = cache.delete(id).await;
                         }
-                        return Err(TmdbError::NotFound { id });
+                        return Err(TmdbError::NotFound { id, ex });
                     }
                     Err(e) => return Err(e),
                 };

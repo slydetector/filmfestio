@@ -163,7 +163,7 @@ async fn refresh_mode_deletes_entry_on_404() {
     let src = CachingSource::new(client, Some(cache.clone()), CacheMode::Refresh);
     assert!(matches!(
         src.movie(999).await,
-        Err(TmdbError::NotFound { id: 999 })
+        Err(TmdbError::NotFound { id: 999, .. })
     ));
     assert!(
         cache.get(999).await.unwrap().is_none(),
