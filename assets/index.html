@@ -25,7 +25,6 @@
   .badge.seeding { background: var(--warn); color: #1a1204; animation: pulse 1.2s infinite; }
   .badge.crawl { background: var(--accent); color: #fff; animation: pulse 1.2s infinite; }
   .badge.cdc { background: #a371f7; color: #fff; animation: pulse 1.2s infinite; }
-  .badge.paused { background: var(--off); color: #0f1115; }
   @keyframes pulse { 50% { opacity: 0.55; } }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
   .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
@@ -72,8 +71,8 @@
     <input type="number" id="crawlLimit" min="1" title="Optional: max items to crawl (empty = all)">
     <button id="cdc">Run CDC now</button>
     <input type="number" id="cdcLimit" min="1" title="Optional: max ids to process (empty = all)">
-    <button id="pause">Pause</button>
-    <button id="resume">Resume</button>
+    <button id="backfill">Backfill day</button>
+    <input type="date" id="backfillDay" title="Past day to re-enumerate and re-fetch (YYYY-MM-DD)">
     <span id="msg"></span>
   </div>
 </div>
@@ -262,8 +261,11 @@ $("cdc").onclick = () => {
   const lim = $("cdcLimit").value;
   action("force-cdc", lim ? { limit: Number(lim) } : {});
 };
-$("pause").onclick = () => action("pause");
-$("resume").onclick = () => action("resume");
+$("backfill").onclick = () => {
+  const d = $("backfillDay").value;
+  if (!d) { $("msg").textContent = "Pick a day first"; return; }
+  action("backfill", { day: d });
+};
 
 pollStatus();
 pollLog();

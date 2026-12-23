@@ -1,4 +1,4 @@
-//! Daemon state machine: `Mode { Steady, Seeding, Crawl, Paused }`.
+//! Daemon state machine: `Mode { Steady, Seeding, Crawl, Cdc }`.
 //!
 //! Transitions are the only mutators: each one logs, persists
 //! `app_state.last_mode_change_at` via a writer job, and broadcasts the
@@ -40,8 +40,6 @@ pub enum Mode {
     Crawl,
     /// A CDC increment run is in progress (single-flight).
     Cdc,
-    /// Operator-paused: no new seed/crawl runs are accepted.
-    Paused,
 }
 
 impl Mode {
@@ -51,7 +49,6 @@ impl Mode {
             Mode::Seeding => "seeding",
             Mode::Crawl => "crawl",
             Mode::Cdc => "cdc",
-            Mode::Paused => "paused",
         }
     }
 }
@@ -249,6 +246,29 @@ impl Daemon {
         *self.crawl_task.lock().unwrap() = Some(child);
     }
 
+    /// Spawn a backfill of one past day (`YYYY-MM-DD`). Single-flight via
+    /// `begin_cdc`/`end_cdc` (the caller must have called `begin_cdc` first).
+    pub fn spawn_backfill(self: Arc<Self>, day: String, label: &'static str) {
+        let label = label.to_string();
+        let daemon = self.clone();
+        let child = tokio::spawn(async move {
+            let res = daemon.run_backfill(&day).await;
+            match &res {
+                Ok(r) => tracing::info!(
+                    ids = r.ids,
+                    upserts = r.upserts,
+                    deletions = r.deletions,
+                    failures = r.failures,
+                    "{label} complete"
+                ),
+                Err(e) => tracing::error!(%e, "{label} failed"),
+            }
+            daemon.end_cdc().await;
+            *daemon.crawl_task.lock().unwrap() = None; // clear on completion
+        });
+        *self.crawl_task.lock().unwrap() = Some(child);
+    }
+
     /// Spawn the daily CDC scheduler (always on). Each fire lands at UTC
     /// midnight + `cdc_delay` and attempts `begin_cdc` → `run_cdc` → `end_cdc`
     /// (a fire that can't acquire `Steady` is skipped; a pre-crawl fire is a
@@ -306,7 +326,7 @@ impl Daemon {
     }
 
     /// Atomic Steady→Seeding. `Err(current)` if not allowed (single-flight:
-    /// `Seeding`, or operator `Paused`).
+    /// a second `force-seed` while Seeding).
     pub async fn begin_seed(&self) -> Result<(), Mode> {
         let allowed = {
             let mut m = self.mode.lock().unwrap();
@@ -330,7 +350,7 @@ impl Daemon {
     }
 
     /// Atomic Steady→Crawl. `Err(current)` if not allowed (single-flight: a
-    /// second `start-crawl` while Crawl, or operator `Paused`).
+    /// second `start-crawl` while Crawl).
     pub async fn begin_crawl(&self) -> Result<(), Mode> {
         let allowed = {
             let mut m = self.mode.lock().unwrap();
@@ -355,8 +375,7 @@ impl Daemon {
     }
 
     /// Atomic Steady→Cdc. `Err(current)` if not allowed (single-flight: a
-    /// second `force-cdc` while Cdc, a scheduler fire while Cdc, or operator
-    /// `Paused`).
+    /// second `force-cdc` while Cdc, a scheduler fire while Cdc).
     pub async fn begin_cdc(&self) -> Result<(), Mode> {
         let allowed = {
             let mut m = self.mode.lock().unwrap();
@@ -610,6 +629,158 @@ impl Daemon {
         run_err.map(|()| report)
     }
 
+    /// Re-enumerate one past day (`YYYY-MM-DD`) and re-fetch the changed
+    /// movies, without advancing the CDC cursor (the day is already
+    /// processed). Recovers changes dropped by a truncated enumeration.
+    /// The caller must have called `begin_cdc` first; this returns the
+    /// daemon to `Steady` via `end_cdc` in `spawn_backfill`.
+    pub async fn run_backfill(&self, day: &str) -> Result<cdc::CdcReport, CdcRunError> {
+        let started = Timestamp::now();
+        let cache_stats = Arc::new(CacheStats::new());
+
+        // Build the `Refresh` source + validate the key (same as run_cdc).
+        let source = match self
+            .build_source(CacheMode::Refresh, cache_stats.clone())
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => return Err(CdcRunError::Cache(e.to_string())),
+        };
+        if let Err(e) = source.validate_key().await {
+            return Err(CdcRunError::Key(e.to_string()));
+        }
+
+        // Enumerate the single day (all pages; retry on the intermittent 400).
+        let day_changes = match self.tmdb.changed_ids_for_day(day).await {
+            Ok(r) => r,
+            Err(e) => {
+                e.log_error("backfill enumeration");
+                return Err(CdcRunError::Enum(e.to_string()));
+            }
+        };
+
+        let truncated_days = if day_changes.truncated {
+            let items_fetched = day_changes.pages * 100;
+            let t = cdc::DayTruncation {
+                day: day.to_string(),
+                total_results: day_changes.total_results,
+                pages_fetched: day_changes.pages,
+                items_fetched,
+                est_lost: day_changes.total_results.saturating_sub(items_fetched),
+                unique_ids_got: day_changes.ids.len() as u32,
+            };
+            tracing::error!(
+                day = %t.day,
+                total_results = t.total_results,
+                pages_fetched = t.pages_fetched,
+                items_fetched = t.items_fetched,
+                est_lost = t.est_lost,
+                unique_ids_got = t.unique_ids_got,
+                "backfill data loss: TMDB /movie/changes page cap hit — changes past the cap are dropped"
+            );
+            vec![t]
+        } else {
+            Vec::new()
+        };
+
+        let id_count = day_changes.ids.len();
+        let progress = Arc::new(CrawlProgress::new(id_count as u64));
+        *self.current_progress.write().unwrap() = Some(progress.clone());
+        let ticker = self.spawn_ticker(progress.clone(), cache_stats.clone(), "backfill");
+
+        let res = pool::run(
+            day_changes.ids,
+            &source,
+            &self.store.writer_tx(),
+            &progress,
+            &pool::PoolConfig {
+                workers: self.crawl.workers,
+                retries: self.crawl.retries,
+                backoff_base: Duration::from_secs(1),
+                delete_on_404: true,
+                updated_by: "cdc",
+            },
+            &self.cancel,
+        )
+        .await;
+
+        ticker.abort();
+        *self.current_progress.write().unwrap() = None;
+
+        let aborted = res.is_err() || self.cancel.is_cancelled();
+        let report = cdc::CdcReport {
+            window_start_utc: day.to_string(),
+            window_end_utc: day.to_string(),
+            pages: day_changes.pages,
+            ids: id_count as i64,
+            upserts: progress.ok() as i64,
+            deletions: progress.deletions() as i64,
+            deleted_sample: progress.deleted_sample(),
+            not_found: progress.not_found() as i64,
+            failures: progress.failed() as i64,
+            duration_ms: (Timestamp::now() - started).as_millis() as i64,
+            aborted,
+            truncated_days,
+        };
+        tracing::info!(
+            done = progress.done(),
+            total = progress.total(),
+            upserts = progress.ok(),
+            deletions = progress.deletions(),
+            failed = progress.failed(),
+            day = %day,
+            duration = crate::util::humanize_secs(report.duration_ms as f64 / 1000.0),
+            "backfill complete"
+        );
+        self.record_backfill(started, &report, res.is_err()).await;
+        res.map_err(CdcRunError::Run).map(|()| report)
+    }
+
+    /// Record a backfill `tmdb_runs` row (kind `'backfill'`). Unlike
+    /// `record_cdc`, a backfill re-fetches a past day and does NOT advance
+    /// the CDC cursor.
+    async fn record_backfill(&self, started: Timestamp, report: &cdc::CdcReport, failed: bool) {
+        let status = if failed { "failed" } else { "ok" };
+        let detail = serde_json::json!({
+            "status": status,
+            "window_start": report.window_start_utc,
+            "window_end": report.window_end_utc,
+            "workers": self.crawl.workers,
+            "cache_on": self.crawl.cache_url.is_some(),
+            "aborted": report.aborted,
+            "truncated_days": report.truncated_days,
+            "backfill": true,
+        })
+        .to_string();
+        let fin = Timestamp::now();
+        let pool = self.store.pool();
+        let deleted_ids = serde_json::json!(report.deleted_sample).to_string();
+        let started_s = started.to_string();
+        let fin_s = fin.to_string();
+        if let Err(e) = sqlx::query(
+            "INSERT INTO tmdb_runs (kind, detail, window_start, window_end, pages, ids, upserts, deletions, deleted_ids, not_found, failures, duration_ms, started_at, finished_at) \
+             VALUES ('backfill', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        )
+        .bind(&detail)
+        .bind(&report.window_start_utc)
+        .bind(&report.window_end_utc)
+        .bind(report.pages as i64)
+        .bind(report.ids)
+        .bind(report.upserts)
+        .bind(report.deletions)
+        .bind(&deleted_ids)
+        .bind(report.not_found)
+        .bind(report.failures)
+        .bind(report.duration_ms)
+        .bind(&started_s)
+        .bind(&fin_s)
+        .execute(&pool)
+        .await
+        {
+            tracing::error!(%e, "failed to record backfill run");
+        }
+    }
+
     /// Record a `tmdb_runs` row (always) and — on a non-aborted run — advance
     /// the cursor (`cdc_processed_through`) + the `app_state.cdc_*` rollups in
     /// ONE transaction. An aborted run records `status='failed'` and leaves the
@@ -858,16 +1029,6 @@ impl Daemon {
                 );
             }
         })
-    }
-
-    /// Operator pause: no new seed runs are accepted until resume.
-    pub async fn pause(&self) {
-        self.persist(Mode::Paused).await;
-    }
-
-    /// Operator resume: back to steady (does not start a seed run).
-    pub async fn resume(&self) {
-        self.persist(Mode::Steady).await;
     }
 
     /// One full streaming seed run (resolve → stream → load → diff), with

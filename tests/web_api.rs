@@ -1,5 +1,5 @@
 //! Web surface — healthz probe (200/503), status payload shape,
-//! runs/log endpoints, force-seed actions (202/400/409), pause/resume,
+//! runs/log endpoints, force-seed actions (202/400/409), backfill,
 //! embedded UI + manifest.
 
 mod common;
@@ -191,34 +191,30 @@ async fn force_seed_409_while_seeding() {
 }
 
 #[tokio::test]
-async fn pause_resume_and_409_while_paused() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = make_app(dir.path(), "http://127.0.0.1:1/p/exports/".into()).await;
-
-    let (st, v) = post(&app, "/api/actions/pause", "{}").await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v["state"], "paused");
-    let (_, s) = get(&app, "/api/status").await;
-    assert_eq!(s["state"], "paused");
-
-    let (st, v) = post(&app, "/api/actions/force-seed", "{}").await;
-    assert_eq!(st, StatusCode::CONFLICT);
-    assert_eq!(v["state"], "paused");
-
-    let (st, v) = post(&app, "/api/actions/resume", "{}").await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v["state"], "steady");
-    let (_, s) = get(&app, "/api/status").await;
-    assert_eq!(s["state"], "steady");
-}
-
-#[tokio::test]
 async fn force_seed_400_on_bad_date() {
     let dir = tempfile::tempdir().unwrap();
     let app = make_app(dir.path(), "http://127.0.0.1:1/p/exports/".into()).await;
     let (st, v) = post(&app, "/api/actions/force-seed", r#"{"date":"nope"}"#).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert!(v["error"].as_str().unwrap().contains("invalid date"));
+}
+
+#[tokio::test]
+async fn backfill_400_on_bad_date() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path(), "http://127.0.0.1:1/p/exports/".into()).await;
+    let (st, v) = post(&app, "/api/actions/backfill", r#"{"day":"nope"}"#).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("invalid date"));
+}
+
+#[tokio::test]
+async fn backfill_accepts_valid_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = make_app(dir.path(), "http://127.0.0.1:1/p/exports/".into()).await;
+    let (st, v) = post(&app, "/api/actions/backfill", r#"{"day":"2026-12-20"}"#).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(v["day"], "2026-12-20");
 }
 
 #[tokio::test]
@@ -503,15 +499,4 @@ async fn start_crawl_bad_key_fails_run() {
         .await
         .unwrap();
     assert_eq!(movies, 0, "no movies written, rollups unchanged");
-}
-
-/// start-crawl while Paused → 409.
-#[tokio::test]
-async fn start_crawl_409_when_paused() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = make_app(dir.path(), "http://127.0.0.1:1/p/exports/".into()).await;
-    let (st, _) = post(&app, "/api/actions/pause", "{}").await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, _) = post(&app, "/api/actions/start-crawl", "{}").await;
-    assert_eq!(st, StatusCode::CONFLICT);
 }

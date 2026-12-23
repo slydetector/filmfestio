@@ -402,8 +402,7 @@ pub(crate) struct LogQuery {
 }
 
 /// `POST /api/actions/force-seed` — body `{ "date": "YYYY-MM-DD"? }`.
-/// 202 + accepted run; 400 bad date; 409 while Seeding (single-flight) or
-/// Paused.
+/// 202 + accepted run; 400 bad date; 409 while Seeding (single-flight).
 pub(crate) async fn force_seed(
     State(s): State<AppState>,
     Json(body): Json<ForceSeedBody>,
@@ -449,7 +448,7 @@ pub(crate) struct ForceSeedBody {
 
 /// `POST /api/actions/start-crawl` — body `{ "limit": N? }`. Starts a TMDB
 /// crawl of the unfetched ids (popularity-ordered). 202 + accepted; 409 while
-/// Crawl (single-flight) or Paused. The per-run `limit` caps items fetched and
+/// Crawl (single-flight). The per-run `limit` caps items fetched and
 /// overrides the config `FILMFESTIO_TMDB_CRAWL_LIMIT` when present.
 pub(crate) async fn start_crawl(
     State(s): State<AppState>,
@@ -480,7 +479,7 @@ pub(crate) struct StartCrawlBody {
 
 /// `POST /api/actions/force-cdc` — body `{ "limit": N? }`. Runs a CDC pass now
 /// (enumerate → re-fetch → upsert/delete → advance the cursor). 202 + accepted;
-/// 409 while Cdc (single-flight) or Paused. `limit` caps the enumerated ids.
+/// 409 while Cdc (single-flight). `limit` caps the enumerated ids.
 pub(crate) async fn force_cdc(
     State(s): State<AppState>,
     Json(body): Json<ForceCdcBody>,
@@ -508,14 +507,43 @@ pub(crate) struct ForceCdcBody {
     limit: Option<u64>,
 }
 
-pub(crate) async fn pause(State(s): State<AppState>) -> JsonResponse<Value> {
-    s.daemon.pause().await;
-    JsonResponse(json!({ "state": "paused" }))
+/// `POST /api/actions/backfill` — body `{ "day": "YYYY-MM-DD" }`. Re-enumerates
+/// one past day and re-fetches the changed movies, without advancing the CDC
+/// cursor (the day is already processed). Recovers changes dropped by a
+/// truncated enumeration. 202 + accepted; 400 bad date; 409 while Cdc
+/// (single-flight).
+pub(crate) async fn backfill(
+    State(s): State<AppState>,
+    Json(body): Json<BackfillBody>,
+) -> Result<Response, ApiError> {
+    let day = Date::from_str(&body.day).map_err(|e| {
+        json_err(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": format!("invalid date {:?}: {e}", body.day) }),
+        )
+    })?;
+    let day_str = day.to_string();
+
+    s.daemon.begin_cdc().await.map_err(|mode| {
+        json_err(
+            StatusCode::CONFLICT,
+            json!({
+                "error": format!("cannot backfill while {}", mode.as_str()),
+                "state": mode.as_str(),
+            }),
+        )
+    })?;
+
+    s.daemon.clone().spawn_backfill(day_str.clone(), "backfill");
+
+    let mut r = JsonResponse(json!({ "state": "cdc", "day": day_str })).into_response();
+    *r.status_mut() = StatusCode::ACCEPTED;
+    Ok(r)
 }
 
-pub(crate) async fn resume(State(s): State<AppState>) -> JsonResponse<Value> {
-    s.daemon.resume().await;
-    JsonResponse(json!({ "state": "steady" }))
+#[derive(Deserialize)]
+pub(crate) struct BackfillBody {
+    day: String,
 }
 
 /// The `POST /api/config` body: an optional token (absent = create a new config;

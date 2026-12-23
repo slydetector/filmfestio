@@ -122,8 +122,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/actions/force-seed", post(api::force_seed))
         .route("/api/actions/start-crawl", post(api::start_crawl))
         .route("/api/actions/force-cdc", post(api::force_cdc))
-        .route("/api/actions/pause", post(api::pause))
-        .route("/api/actions/resume", post(api::resume))
+        .route("/api/actions/backfill", post(api::backfill))
         .layer(middleware::from_fn(trace_request))
         .layer(CorsLayer::permissive())
         // Full response compression (gzip/brotli/deflate/zstd), following the
