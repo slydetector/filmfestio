@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use fs2::FileExt;
 use sqlx::pool::PoolOptions;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteSynchronous};
+use sqlx::sqlite::{
+    SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteSynchronous,
+};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
@@ -99,10 +101,11 @@ impl Store {
         })?;
         tracing::debug!(path = %lock_path.display(), "lock acquired");
 
-        // 2. Pool (WAL, busy_timeout, FKs).
+        // 2. Pool (WAL, busy_timeout, FKs, incremental auto_vacuum).
         let options = SqliteConnectOptions::new()
             .filename(&db_path)
             .create_if_missing(true)
+            .auto_vacuum(SqliteAutoVacuum::Incremental)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
@@ -113,6 +116,49 @@ impl Store {
             .connect_with(options)
             .await
             .map_err(|e| StoreError::Open(e.to_string()))?;
+
+        // 2b. One-time migration: `PRAGMA auto_vacuum = INCREMENTAL` on an
+        // existing DB does not take effect until a full `VACUUM` runs (the
+        // pragma is pending in the connection, not written to the header).
+        // A fresh DB already reports `2` (INCREMENTAL) and skips this. The
+        // DB is idle here (no requests served yet), so the exclusive lock a
+        // full `VACUUM` takes is safe; it also reclaims any freelist the
+        // pre-vacuum era accumulated.
+        let auto_vacuum: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(0);
+        if auto_vacuum != 2 {
+            let freelist_before: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+                .fetch_one(&pool)
+                .await
+                .unwrap_or(0);
+            let pages_before: i64 = sqlx::query_scalar("PRAGMA page_count")
+                .fetch_one(&pool)
+                .await
+                .unwrap_or(0);
+            let t = std::time::Instant::now();
+            sqlx::query("VACUUM")
+                .execute(&pool)
+                .await
+                .map_err(|e| StoreError::Open(e.to_string()))?;
+            let freelist_after: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+                .fetch_one(&pool)
+                .await
+                .unwrap_or(0);
+            let pages_after: i64 = sqlx::query_scalar("PRAGMA page_count")
+                .fetch_one(&pool)
+                .await
+                .unwrap_or(0);
+            tracing::info!(
+                elapsed_ms = t.elapsed().as_millis(),
+                freelist_before,
+                freelist_after,
+                page_count_before = pages_before,
+                page_count_after = pages_after,
+                "one-time VACUUM applied incremental auto_vacuum (migration)"
+            );
+        }
 
         // 3. Migrations (sqlx) + a readable schema-state line on every
         // startup. `Migrator::run` returns no count, so measure
@@ -387,6 +433,74 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(tables, 1);
+        s.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn init_migrates_legacy_db_to_incremental_auto_vacuum() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("filmfestio.db");
+        // Pre-create a legacy DB: `auto_vacuum = NONE` (default) + a freelist
+        // from deletions (the pre-vacuum era).
+        let legacy_opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let legacy = SqlitePool::connect_with(legacy_opts).await.unwrap();
+        sqlx::query("CREATE TABLE legacy_probe (id INTEGER PRIMARY KEY, blob BLOB)")
+            .execute(&legacy)
+            .await
+            .unwrap();
+        for i in 0..2000 {
+            sqlx::query("INSERT INTO legacy_probe VALUES (?1, ?2)")
+                .bind(i)
+                .bind(vec![0u8; 1024])
+                .execute(&legacy)
+                .await
+                .unwrap();
+        }
+        sqlx::query("DELETE FROM legacy_probe WHERE id % 2 = 0")
+            .execute(&legacy)
+            .await
+            .unwrap();
+        let before: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+            .fetch_one(&legacy)
+            .await
+            .unwrap();
+        assert!(
+            before > 0,
+            "legacy DB should have freelist pages, got {before}"
+        );
+        legacy.close().await;
+
+        // Store::init must run the one-time VACUUM: applies
+        // `auto_vacuum = INCREMENTAL` and reclaims the freelist.
+        let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
+        let auto_vacuum: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
+            .fetch_one(&s.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            auto_vacuum, 2,
+            "expected incremental auto_vacuum after migration"
+        );
+        let after: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+            .fetch_one(&s.pool())
+            .await
+            .unwrap();
+        assert_eq!(after, 0, "migration VACUUM should reclaim the freelist");
+        s.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn vacuum_job_runs_without_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::init(&test_cfg(dir.path()), None).await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        s.writer_tx()
+            .send(WriteJob::Vacuum { reply: tx })
+            .await
+            .unwrap();
+        assert!(rx.await.unwrap().is_ok());
         s.close().await.unwrap();
     }
 

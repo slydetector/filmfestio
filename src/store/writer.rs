@@ -96,6 +96,14 @@ pub enum WriteJob {
         config_json: String,
         reply: oneshot::Sender<Result<String, String>>,
     },
+    /// Reclaim all freelist pages via `PRAGMA incremental_vacuum` (unbounded;
+    /// a no-op when `auto_vacuum` isn't applied or the freelist is empty).
+    /// Runs through the writer so it serializes with data writes; submitted
+    /// after a CDC, when no more writes are expected until the next run.
+    /// Replies the number of pages reclaimed (`page_count` before − after).
+    Vacuum {
+        reply: oneshot::Sender<Result<u32, String>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -261,6 +269,9 @@ async fn handle_job(
             reply,
         } => {
             let _ = reply.send(save_user_config(pool, token, &config_json).await);
+        }
+        WriteJob::Vacuum { reply } => {
+            let _ = reply.send(vacuum(pool).await);
         }
         // Upserts are batched in the writer loop (`spawn`), never routed here.
         WriteJob::UpsertMovie { .. } => unreachable!("upserts are batched in spawn"),
@@ -441,6 +452,25 @@ async fn delete_movie(pool: &SqlitePool, id: i64) -> Result<u64, String> {
         .await
         .map_err(|e| e.to_string())?;
     Ok(res.rows_affected())
+}
+
+/// Reclaim all freelist pages (`PRAGMA incremental_vacuum`). A no-op when
+/// `auto_vacuum` isn't applied or the freelist is empty. Returns the number
+/// of pages reclaimed (`page_count` before − after).
+async fn vacuum(pool: &SqlitePool) -> Result<u32, String> {
+    let before: i64 = sqlx::query_scalar("PRAGMA page_count")
+        .fetch_one(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query("PRAGMA incremental_vacuum")
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let after: i64 = sqlx::query_scalar("PRAGMA page_count")
+        .fetch_one(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(u32::try_from(before.saturating_sub(after)).unwrap_or(0))
 }
 
 /// Create or update-in-place a `user_configs` row. `token` is `None` for a

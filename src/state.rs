@@ -240,10 +240,40 @@ impl Daemon {
                 ),
                 Err(e) => tracing::error!(%e, "{label} failed"),
             }
+            // Reclaim all freelist pages (the CDC is the only steady-state
+            // deletion source, and no more writes are expected until the next
+            // run). A no-op when `auto_vacuum` isn't applied or the freelist
+            // is empty.
+            daemon.vacuum().await;
             daemon.end_cdc().await;
             *daemon.crawl_task.lock().unwrap() = None; // clear on completion
         });
         *self.crawl_task.lock().unwrap() = Some(child);
+    }
+
+    /// Incremental vacuum (all freelist pages) through the writer. A no-op
+    /// when `auto_vacuum` isn't applied or the freelist is empty. Logs the
+    /// pages reclaimed and the elapsed time.
+    async fn vacuum(&self) {
+        let t = std::time::Instant::now();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .store
+            .writer_tx()
+            .send(WriteJob::Vacuum { reply: tx })
+            .await
+            .is_ok()
+        {
+            match rx.await {
+                Ok(Ok(pages)) => tracing::info!(
+                    pages_reclaimed = pages,
+                    elapsed_ms = t.elapsed().as_millis(),
+                    "cdc vacuum complete"
+                ),
+                Ok(Err(e)) => tracing::error!(%e, "cdc vacuum failed"),
+                Err(_) => tracing::error!("cdc vacuum reply dropped"),
+            }
+        }
     }
 
     /// Spawn a backfill of one past day (`YYYY-MM-DD`). Single-flight via
