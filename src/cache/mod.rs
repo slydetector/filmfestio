@@ -108,7 +108,7 @@ impl CacheStats {
         let hits = self.hits.swap(0, Ordering::Relaxed);
         let misses = self.misses.swap(0, Ordering::Relaxed);
         let total = hits + misses;
-        (total > 0).then(|| hits as f64 / total as f64 * 100.0)
+        (total > 0).then_some(hits as f64 / total as f64 * 100.0)
     }
 }
 

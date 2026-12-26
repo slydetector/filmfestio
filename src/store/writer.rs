@@ -144,7 +144,7 @@ impl BatchStats {
     pub fn take_avg(&self) -> Option<f64> {
         let sum = self.sum.swap(0, Ordering::Relaxed);
         let count = self.count.swap(0, Ordering::Relaxed);
-        (count > 0).then(|| sum as f64 / count as f64)
+        (count > 0).then_some(sum as f64 / count as f64)
     }
 }
 
