@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Stub, resp};
+use common::{Stub, gz_bytes, resp, resp_headers};
 use filmfestio::seed::acquire::{self, DateOutcome, DownloadOpts};
 use jiff::civil::Date;
 
@@ -50,6 +50,35 @@ async fn date_fallback_403_then_200() {
             },
         ]
     );
+}
+
+#[tokio::test]
+async fn production_client_leaves_gzipped_seed_body_raw() {
+    let stub = Stub::spawn().await;
+    let today = d(2026, 11, 15);
+    let plan = filmfestio::seed::dates::plan_dates(None, today);
+    stub.set(
+        &path_for(&plan[0]),
+        vec![resp_headers(
+            200,
+            &gz_bytes(b"seed-data"),
+            vec![("Content-Encoding".into(), "gzip".into())],
+        )],
+    )
+    .await;
+
+    let r = acquire::resolve(
+        &acquire::client(),
+        &stub.base(),
+        &plan,
+        &DownloadOpts::immediate(),
+    )
+    .await
+    .unwrap();
+    let body = r.response.bytes().await.unwrap();
+    // Still the raw gzip stream (magic bytes), not auto-decompressed
+    // `seed-data` — `stream` decodes it exactly once.
+    assert_eq!(&body[..2], &[0x1f, 0x8b]);
 }
 
 #[tokio::test]

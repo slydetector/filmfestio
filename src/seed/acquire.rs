@@ -85,6 +85,10 @@ pub struct AcquireError {
 pub fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
+        // The seed file is itself gzip; `stream` decodes it. Keep
+        // auto-decompression off so a `Content-Encoding: gzip` reply is
+        // not decoded twice.
+        .gzip(false)
         .build()
         .expect("client builder")
 }

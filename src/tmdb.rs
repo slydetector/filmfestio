@@ -289,6 +289,9 @@ impl TmdbClient {
         let http = reqwest::Client::builder()
             // 30 s bounds a single stalled request, not the whole crawl.
             .timeout(Duration::from_secs(30))
+            // Advertise `Accept-Encoding: gzip` and decompress transparently,
+            // so a compressed reply still reaches `.text()` as JSON.
+            .gzip(true)
             .build()
             .expect("client builder");
         Self {

@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Stub, resp, resp_headers};
+use common::{Stub, gz_bytes, resp, resp_headers};
 use filmfestio::tmdb::{self, TmdbClient, TmdbError};
 use std::time::Duration;
 
@@ -94,6 +94,26 @@ async fn http_status_maps_to_typed_error() {
         c.movie(848700).await,
         Err(TmdbError::Server { status: 500, .. })
     ));
+}
+
+#[tokio::test]
+async fn gzipped_movie_response_decompresses_and_parses() {
+    let stub = Stub::spawn().await;
+    let base = format!("http://{}", stub.addr);
+    let c = TmdbClient::with_base(&base, "k");
+
+    stub.set(
+        MOVIE_PATH,
+        vec![resp_headers(
+            200,
+            &gz_bytes(FIXTURE.as_bytes()),
+            vec![("Content-Encoding".into(), "gzip".into())],
+        )],
+    )
+    .await;
+    let p = c.movie(848700).await.unwrap();
+    assert_eq!(p.movie.id, 848700);
+    assert_eq!(p.movie.title.as_deref(), Some("Minotaur"));
 }
 
 #[tokio::test]
